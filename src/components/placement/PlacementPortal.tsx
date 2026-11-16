@@ -6,7 +6,11 @@ import type {
   OpportunityResponse,
   Profile,
 } from '../../types/database';
-import { formatDbError } from '../../utils/domain';
+import {
+  formatDbError,
+  sanitizeStoredPlacementSection,
+} from '../../utils/domain';
+import { readSessionDraft, writeSessionDraft } from '../../utils/formDraft';
 import { ErrorState, TableSkeleton } from '../ui/States';
 import { NewOpportunityModal } from './NewOpportunityModal';
 import { PlacementCandidateProfileView } from './PlacementCandidateProfileView';
@@ -26,30 +30,67 @@ interface PlacementPortalProps {
   loggingOut?: boolean;
 }
 
+interface StoredPlacementNav {
+  activeSection: PlacementSection;
+  selectedCandidateId: string | null;
+  selectedOpportunityId: string | null;
+  selectedCandidateIds: string[];
+  newOppModalOpen: boolean;
+}
+
+function getPlacementNavKey(userId: string) {
+  return `de_placement_nav_${userId}`;
+}
+
 export function PlacementPortal({
   profile,
   onLogout,
   loggingOut = false,
 }: PlacementPortalProps) {
-  const [activeSection, setActiveSection] = useState<PlacementSection>('home');
+  const initialNav = useMemo(
+    () => readSessionDraft<StoredPlacementNav>(getPlacementNavKey(profile.id)),
+    [profile.id],
+  );
+  const [activeSection, setActiveSection] = useState<PlacementSection>(
+    () => sanitizeStoredPlacementSection(initialNav?.activeSection) ?? 'home',
+  );
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(
-    null,
+    () => initialNav?.selectedCandidateId ?? null,
   );
   const [selectedOpportunityId, setSelectedOpportunityId] = useState<
     string | null
-  >(null);
+  >(() => initialNav?.selectedOpportunityId ?? null);
 
   const [candidates, setCandidates] = useState<CandidateProfileFull[]>([]);
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [responses, setResponses] = useState<OpportunityResponse[]>([]);
 
   const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>(
-    [],
+    () => initialNav?.selectedCandidateIds ?? [],
   );
-  const [newOppModalOpen, setNewOppModalOpen] = useState(false);
+  const [newOppModalOpen, setNewOppModalOpen] = useState<boolean>(
+    () => Boolean(initialNav?.newOppModalOpen),
+  );
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    writeSessionDraft<StoredPlacementNav>(getPlacementNavKey(profile.id), {
+      activeSection,
+      selectedCandidateId,
+      selectedOpportunityId,
+      selectedCandidateIds,
+      newOppModalOpen,
+    });
+  }, [
+    profile.id,
+    activeSection,
+    selectedCandidateId,
+    selectedOpportunityId,
+    selectedCandidateIds,
+    newOppModalOpen,
+  ]);
 
   const loadWorkspace = useCallback(async (showSkeleton = true) => {
     const client = supabase;

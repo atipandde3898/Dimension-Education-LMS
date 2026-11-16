@@ -15,10 +15,12 @@ import {
   computeOnboardingProgress,
   formatDateTime,
   formatDbError,
+  formatUploadError,
   maskPan,
   normalizeAndValidatePan,
   validateAndBuildDocUpload,
 } from '../../utils/domain';
+import { prepareUploadFile } from '../../utils/imageUpload';
 import {
   DocumentPreviewModal,
   DocumentStatusBadge,
@@ -66,11 +68,6 @@ export function CandidateOnboardingView({
   cv,
   onRefresh,
 }: CandidateOnboardingViewProps) {
-  // Profile photo image preview before uploading
-  const [pendingPhotoFile, setPendingPhotoFile] = useState<File | null>(null);
-  const [pendingPhotoPreviewUrl, setPendingPhotoPreviewUrl] = useState<
-    string | null
-  >(null);
 
   // PAN form state — never pre-populated with raw PAN
   const [editingPan, setEditingPan] = useState(false);
@@ -160,7 +157,7 @@ export function CandidateOnboardingView({
     await onRefresh();
   };
 
-  const performUpload = async (docType: DocTypeValue, file: File) => {
+  const performUpload = async (docType: DocTypeValue, rawFile: File) => {
     const client = supabase;
     if (!client) return;
 
@@ -169,68 +166,81 @@ export function CandidateOnboardingView({
       return;
     }
 
-    const validation = validateAndBuildDocUpload(candidateId, docType, file);
-    if (!validation.ok) {
-      setUploadErrors((prev) => ({ ...prev, [docType]: validation.error }));
-      return;
-    }
-
     setUploadingDoc((prev) => ({ ...prev, [docType]: true }));
     setUploadErrors((prev) => ({ ...prev, [docType]: null }));
+    setSelectedFiles((prev) => ({ ...prev, [docType]: rawFile }));
 
-    const { error: storageErr } = await client.storage
-      .from(CANDIDATE_DOCS_BUCKET)
-      .upload(validation.storagePath, file, {
-        upsert: true,
-        contentType: file.type || undefined,
+    try {
+      const preparedFile = await prepareUploadFile(rawFile, {
+        imagesOnly: docType === 'profile_photo',
       });
 
-    if (storageErr) {
+      const validation = validateAndBuildDocUpload(
+        candidateId,
+        docType,
+        preparedFile,
+      );
+      if (!validation.ok) {
+        setUploadErrors((prev) => ({ ...prev, [docType]: validation.error }));
+        return;
+      }
+
+      const { error: storageErr } = await client.storage
+        .from(CANDIDATE_DOCS_BUCKET)
+        .upload(validation.storagePath, preparedFile, {
+          upsert: true,
+          contentType: preparedFile.type || undefined,
+        });
+
+      if (storageErr) {
+        setUploadErrors((prev) => ({
+          ...prev,
+          [docType]: formatUploadError(storageErr),
+        }));
+        return;
+      }
+
+      const docPayload = buildCandidateDocUpsertPayload(
+        candidateId,
+        docType,
+        validation.storagePath,
+      );
+
+      const { error: dbErr } = await client
+        .from('documents')
+        .upsert(docPayload, { onConflict: 'candidate_id,doc_type' });
+
+      if (dbErr) {
+        setUploadErrors((prev) => ({
+          ...prev,
+          [docType]: formatUploadError(dbErr),
+        }));
+        return;
+      }
+
+      // Clear retry file and input on success
+      setSelectedFiles((prev) => {
+        const next = { ...prev };
+        delete next[docType];
+        return next;
+      });
+      const inputEl = fileInputRefs.current[docType];
+      if (inputEl) {
+        inputEl.value = '';
+      }
+
+      await onRefresh();
+    } catch (err) {
+      setUploadErrors((prev) => ({
+        ...prev,
+        [docType]: formatUploadError(
+          err,
+          typeof navigator !== 'undefined' && navigator.onLine === false,
+        ),
+      }));
+    } finally {
       setUploadingDoc((prev) => ({ ...prev, [docType]: false }));
-      setUploadErrors((prev) => ({
-        ...prev,
-        [docType]: formatDbError(storageErr),
-      }));
-      return;
     }
-
-    const docPayload = buildCandidateDocUpsertPayload(
-      candidateId,
-      docType,
-      validation.storagePath,
-    );
-
-    const { error: dbErr } = await client
-      .from('documents')
-      .upsert(docPayload, { onConflict: 'candidate_id,doc_type' });
-
-    setUploadingDoc((prev) => ({ ...prev, [docType]: false }));
-
-    if (dbErr) {
-      setUploadErrors((prev) => ({
-        ...prev,
-        [docType]: formatDbError(dbErr),
-      }));
-      return;
-    }
-
-    if (docType === 'profile_photo') {
-      setPendingPhotoFile(null);
-      setPendingPhotoPreviewUrl(null);
-    }
-
-    // Clear selected file and input on success
-    setSelectedFiles((prev) => {
-      const next = { ...prev };
-      delete next[docType];
-      return next;
-    });
-    const inputEl = fileInputRefs.current[docType];
-    if (inputEl) {
-      inputEl.value = '';
-    }
-
-    await onRefresh();
   };
 
   const handleFileSelected = (
@@ -238,29 +248,10 @@ export function CandidateOnboardingView({
     e: React.ChangeEvent<HTMLInputElement>,
   ) => {
     const file = e.target.files?.[0];
+    // Reset input value right away so selecting the same photo/camera shot again still triggers onChange
+    e.target.value = '';
     if (!file) return;
 
-    if (docType === 'profile_photo') {
-      const validation = validateAndBuildDocUpload(
-        candidateId,
-        'profile_photo',
-        file,
-      );
-      if (!validation.ok) {
-        setUploadErrors((prev) => ({
-          ...prev,
-          profile_photo: validation.error,
-        }));
-        return;
-      }
-      setUploadErrors((prev) => ({ ...prev, profile_photo: null }));
-      setPendingPhotoFile(file);
-      const previewUrl = URL.createObjectURL(file);
-      setPendingPhotoPreviewUrl(previewUrl);
-      return;
-    }
-
-    setSelectedFiles((prev) => ({ ...prev, [docType]: file }));
     void performUpload(docType, file);
   };
 
@@ -347,57 +338,6 @@ export function CandidateOnboardingView({
 
                 <DocumentStatusBadge status={status} />
               </div>
-
-              {/* Profile Photo Preview before uploading */}
-              {docType === 'profile_photo' && pendingPhotoPreviewUrl && (
-                <div className="p-4 bg-blue-50/70 border border-blue-200 rounded-xl space-y-3">
-                  <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4">
-                    <img
-                      src={pendingPhotoPreviewUrl}
-                      alt="Profile photo preview"
-                      className="w-24 h-24 rounded-lg object-cover border-2 border-white shadow-xs shrink-0"
-                    />
-                    <div className="space-y-1">
-                      <p className="text-xs font-semibold text-slate-900">
-                        Selected Photo Preview
-                      </p>
-                      <p className="text-xs text-slate-600">
-                        Recent passport-style photo, face clearly visible, plain background.
-                      </p>
-                      <p className="font-mono text-[11px] text-slate-500">
-                        {pendingPhotoFile?.name} ({(Number(pendingPhotoFile?.size ?? 0) / 1024).toFixed(0)} KB)
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={isUploading}
-                      onClick={() => {
-                        if (pendingPhotoFile) {
-                          void performUpload('profile_photo', pendingPhotoFile);
-                        }
-                      }}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors shadow-xs"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>{isUploading ? 'Uploading photo…' : 'Upload Photo'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isUploading}
-                      onClick={() => {
-                        setPendingPhotoFile(null);
-                        setPendingPhotoPreviewUrl(null);
-                      }}
-                      className="px-3 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
 
               {/* Rejected Review Note */}
               {isRejected && (
@@ -516,6 +456,25 @@ export function CandidateOnboardingView({
 
               {/* Upload & View Controls */}
               <div className="pt-3 border-t border-slate-100 space-y-3">
+                {isUploading && (
+                  <div
+                    role="status"
+                    className="p-3 bg-blue-50/80 border border-blue-200 rounded-lg space-y-2"
+                  >
+                    <div className="flex items-center gap-2 text-xs font-medium text-blue-900">
+                      <span className="w-3.5 h-3.5 border-2 border-blue-300 border-t-blue-700 rounded-full animate-spin shrink-0" />
+                      <span>
+                        {docType === 'profile_photo'
+                          ? 'Preparing and uploading photo…'
+                          : 'Preparing and uploading file…'}
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full bg-blue-100 rounded-full overflow-hidden">
+                      <div className="h-full w-2/3 bg-blue-600 rounded-full animate-pulse" />
+                    </div>
+                  </div>
+                )}
+
                 {uploadErr && (
                   <div
                     role="alert"
@@ -550,8 +509,8 @@ export function CandidateOnboardingView({
                     ) : (
                       <span>
                         {docType === 'profile_photo'
-                          ? 'Accepted formats: JPG, PNG · Max 5 MB'
-                          : 'Accepted formats: PDF, JPG, PNG · Max 5 MB'}
+                          ? 'Accepted: Image photo · Automatically resized to JPEG'
+                          : 'Accepted formats: PDF or image · Max 5 MB'}
                       </span>
                     )}
                   </div>
@@ -582,8 +541,8 @@ export function CandidateOnboardingView({
                       type="file"
                       accept={
                         docType === 'profile_photo'
-                          ? '.jpg,.jpeg,.png,image/jpeg,image/png'
-                          : '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png'
+                          ? 'image/*'
+                          : 'image/*,.pdf,application/pdf,.heic,.heif,.webp'
                       }
                       disabled={isApproved || isUploading}
                       onChange={(e) => handleFileSelected(docType, e)}

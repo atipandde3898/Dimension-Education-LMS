@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
@@ -17,12 +17,15 @@ import type {
   OpportunityResponseState,
 } from '../../types/database';
 import {
+  EMAIL_QUEUED_CONFIRMATION,
   OPPORTUNITY_FILES_BUCKET,
   OPPORTUNITY_VISIBILITY_HOURS,
   type OpportunityVisibilityHours,
   PIPELINE_STAGE_OPTIONS,
   RESPONSE_STATE_OPTIONS,
   buildSendOpportunityFeedback,
+  buildSendOpportunityRpcParams,
+  buildSetPipelineStageRpcParams,
   computeOpportunityStatus,
   formatCandidateStatusLabel,
   formatDate,
@@ -34,6 +37,11 @@ import {
   isClosedRejectionStage,
   shouldAllowPipelineStageEmail,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import {
   type BundleExportProgress,
   exportInterestedCandidatesBundle,
@@ -69,13 +77,16 @@ function ResponseRowPipelineEditor({
   onSaved,
 }: {
   row: OpportunityResponse;
-  onSaved: (msg: string) => void;
+  onSaved: (msg: string, emailNote?: string | null) => void;
 }) {
   const [stage, setStage] = useState<string>(row.pipeline_stage ?? '');
   const [note, setNote] = useState<string>(row.stage_note ?? '');
   const [sendEmail, setSendEmail] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [inlineSavedNotice, setInlineSavedNotice] = useState<string | null>(
+    null,
+  );
 
   const showEmailCheckbox = shouldAllowPipelineStageEmail(stage);
 
@@ -95,17 +106,17 @@ function ResponseRowPipelineEditor({
 
     setSaving(true);
     setError(null);
+    setInlineSavedNotice(null);
 
-    const willEmail =
-      shouldAllowPipelineStageEmail(chosenStage) &&
-      (forceEmail !== undefined ? forceEmail : sendEmail);
-
-    const { error: rpcErr } = await client.rpc('set_pipeline_stage', {
-      p_recipient: row.recipient_id,
-      p_stage: chosenStage,
-      p_note: note.trim() || null,
-      p_email: willEmail,
+    const rpcParams = buildSetPipelineStageRpcParams({
+      recipientId: row.recipient_id,
+      stage: chosenStage,
+      note,
+      emailCandidate:
+        forceEmail !== undefined ? forceEmail : sendEmail,
     });
+
+    const { error: rpcErr } = await client.rpc('set_pipeline_stage', rpcParams);
 
     setSaving(false);
 
@@ -115,9 +126,17 @@ function ResponseRowPipelineEditor({
     }
 
     setSendEmail(false);
-    onSaved(
-      `Updated ${row.full_name} to ${formatPipelineStageLabel(chosenStage)}${willEmail ? ' with email notification' : ''}.`,
-    );
+    if (rpcParams.p_email) {
+      setInlineSavedNotice(EMAIL_QUEUED_CONFIRMATION);
+      onSaved(
+        EMAIL_QUEUED_CONFIRMATION,
+        `Updated ${row.full_name} to ${formatPipelineStageLabel(chosenStage)}.`,
+      );
+    } else {
+      onSaved(
+        `Updated ${row.full_name} to ${formatPipelineStageLabel(chosenStage)}.`,
+      );
+    }
   };
 
   return (
@@ -131,6 +150,7 @@ function ResponseRowPipelineEditor({
             const val = e.target.value;
             setStage(val);
             setSendEmail(false);
+            setInlineSavedNotice(null);
             if (error) setError(null);
             if (val && val !== (row.pipeline_stage ?? '')) {
               // For stages without an email option, save immediately;
@@ -158,6 +178,7 @@ function ResponseRowPipelineEditor({
           disabled={saving}
           onChange={(e) => {
             setNote(e.target.value);
+            setInlineSavedNotice(null);
             if (error) setError(null);
           }}
           className="flex-1 min-w-[120px] px-2.5 py-1.5 text-xs bg-white border border-[#E3E9F0] rounded-lg"
@@ -177,16 +198,32 @@ function ResponseRowPipelineEditor({
       </div>
 
       {showEmailCheckbox && (
-        <label className="inline-flex items-center gap-2 text-xs text-[#0B1F3A] bg-[#F5F8FB] px-2.5 py-1.5 rounded-lg border border-[#E3E9F0] cursor-pointer select-none">
+        <label className="flex items-start gap-2 text-xs text-[#0B1F3A] bg-[#F5F8FB] px-2.5 py-1.5 rounded-lg border border-[#E3E9F0] cursor-pointer select-none">
           <input
             type="checkbox"
             checked={sendEmail}
             disabled={saving}
-            onChange={(e) => setSendEmail(e.target.checked)}
-            className="h-3.5 w-3.5 rounded border-slate-300 text-[#0FA3A3] focus:ring-[#0FA3A3]"
+            onChange={(e) => {
+              setSendEmail(e.target.checked);
+              setInlineSavedNotice(null);
+            }}
+            className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-[#0FA3A3] focus:ring-[#0FA3A3]"
           />
-          <span>Email the candidate about this change</span>
+          <span className="space-y-0.5">
+            <span className="block font-medium">
+              Email the candidate about this change
+            </span>
+            <span className="block text-[11px] text-[#5B6B7F]">
+              A short, polite email goes out within about 5 minutes.
+            </span>
+          </span>
         </label>
+      )}
+
+      {inlineSavedNotice && (
+        <p role="status" className="text-[11px] font-medium text-[#1F9D6B]">
+          {inlineSavedNotice}
+        </p>
       )}
 
       {error && (
@@ -196,6 +233,14 @@ function ResponseRowPipelineEditor({
       )}
     </div>
   );
+}
+
+interface OppAddCandidatesDraft {
+  open: boolean;
+  search: string;
+  selectedIds: string[];
+  hours: OpportunityVisibilityHours;
+  emailCandidates: boolean;
 }
 
 export function PlacementOpportunityDetailView({
@@ -211,6 +256,11 @@ export function PlacementOpportunityDetailView({
   onBack,
   onRefresh,
 }: PlacementOpportunityDetailViewProps) {
+  const addDraftKey = `de_draft_opp_add_cand_${opportunity.id}`;
+  const initialAddDraft = useRef<OppAddCandidatesDraft | null>(
+    readSessionDraft<OppAddCandidatesDraft>(addDraftKey),
+  );
+
   const [responseFilter, setResponseFilter] = useState<string>('all');
   const [stageFilter, setStageFilter] = useState<string>('all');
   const [previewJdOpen, setPreviewJdOpen] = useState(false);
@@ -218,17 +268,50 @@ export function PlacementOpportunityDetailView({
   const [cancellingOpp, setCancellingOpp] = useState(false);
 
   // Add candidates modal
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [addSearch, setAddSearch] = useState('');
-  const [addSelectedIds, setAddSelectedIds] = useState<string[]>([]);
-  const [addHours, setAddHours] = useState<OpportunityVisibilityHours>(24);
+  const [addModalOpen, setAddModalOpen] = useState(
+    () => Boolean(initialAddDraft.current?.open),
+  );
+  const [addSearch, setAddSearch] = useState(
+    () => initialAddDraft.current?.search ?? '',
+  );
+  const [addSelectedIds, setAddSelectedIds] = useState<string[]>(
+    () => initialAddDraft.current?.selectedIds ?? [],
+  );
+  const [addHours, setAddHours] = useState<OpportunityVisibilityHours>(
+    () => initialAddDraft.current?.hours ?? 24,
+  );
+  const [addEmailCandidates, setAddEmailCandidates] = useState(
+    () => initialAddDraft.current?.emailCandidates ?? true,
+  );
   const [addingSending, setAddingSending] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (addModalOpen) {
+      writeSessionDraft<OppAddCandidatesDraft>(addDraftKey, {
+        open: true,
+        search: addSearch,
+        selectedIds: addSelectedIds,
+        hours: addHours,
+        emailCandidates: addEmailCandidates,
+      });
+    } else {
+      clearSessionDraft(addDraftKey);
+    }
+  }, [
+    addDraftKey,
+    addModalOpen,
+    addSearch,
+    addSelectedIds,
+    addHours,
+    addEmailCandidates,
+  ]);
 
   // Banner feedback
   const [banner, setBanner] = useState<{
     type: 'error' | 'success';
     primary: string;
+    note?: string | null;
     detail?: string | null;
   } | null>(null);
 
@@ -306,8 +389,14 @@ export function PlacementOpportunityDetailView({
     setAddSearch('');
     setAddSelectedIds([]);
     setAddHours(24);
+    setAddEmailCandidates(true);
     setAddError(null);
     setAddModalOpen(true);
+  };
+
+  const handleCloseAddModal = () => {
+    setAddModalOpen(false);
+    clearSessionDraft(addDraftKey);
   };
 
   const handleSubmitAddCandidates = async (e: React.FormEvent) => {
@@ -323,13 +412,16 @@ export function PlacementOpportunityDetailView({
     setAddingSending(true);
     setAddError(null);
 
+    const rpcParams = buildSendOpportunityRpcParams({
+      opportunityId: opportunity.id,
+      candidateIds: addSelectedIds,
+      hours: addHours,
+      emailCandidates: addEmailCandidates,
+    });
+
     const { data: sentCountData, error: rpcErr } = await client.rpc(
       'send_opportunity',
-      {
-        p_opportunity: opportunity.id,
-        p_candidates: addSelectedIds,
-        p_hours: addHours,
-      },
+      rpcParams,
     );
 
     setAddingSending(false);
@@ -348,10 +440,11 @@ export function PlacementOpportunityDetailView({
       addSelectedIds.length,
     );
 
-    setAddModalOpen(false);
+    handleCloseAddModal();
     setBanner({
       type: 'success',
       primary: feedback.primary,
+      note: rpcParams.p_email ? EMAIL_QUEUED_CONFIRMATION : null,
       detail: feedback.skipped,
     });
     await onRefresh();
@@ -607,6 +700,7 @@ export function PlacementOpportunityDetailView({
           }`}
         >
           <p className="font-semibold">{banner.primary}</p>
+          {banner.note && <p className="font-medium">{banner.note}</p>}
           {banner.detail && (
             <p className="text-[#C98A0B] font-medium">{banner.detail}</p>
           )}
@@ -764,8 +858,12 @@ export function PlacementOpportunityDetailView({
                       {row.response_state === 'interested' ? (
                         <ResponseRowPipelineEditor
                           row={row}
-                          onSaved={(msg) => {
-                            setBanner({ type: 'success', primary: msg });
+                          onSaved={(msg, emailNote) => {
+                            setBanner({
+                              type: 'success',
+                              primary: msg,
+                              note: emailNote,
+                            });
                             void onRefresh();
                           }}
                         />
@@ -816,8 +914,12 @@ export function PlacementOpportunityDetailView({
                 {row.response_state === 'interested' && (
                   <ResponseRowPipelineEditor
                     row={row}
-                    onSaved={(msg) => {
-                      setBanner({ type: 'success', primary: msg });
+                    onSaved={(msg, emailNote) => {
+                      setBanner({
+                        type: 'success',
+                        primary: msg,
+                        note: emailNote,
+                      });
                       void onRefresh();
                     }}
                   />
@@ -840,7 +942,7 @@ export function PlacementOpportunityDetailView({
       {/* Add Candidates Modal */}
       <Modal
         open={addModalOpen}
-        onClose={() => !addingSending && setAddModalOpen(false)}
+        onClose={() => !addingSending && handleCloseAddModal()}
         title="Add Candidates to Opportunity"
         description="Send this opening to additional candidates. Candidates who have already answered are unaffected."
         maxWidthClass="max-w-lg"
@@ -928,10 +1030,28 @@ export function PlacementOpportunityDetailView({
             </div>
           </div>
 
+          <label className="flex items-start gap-2.5 p-3 bg-[#F5F8FB] border border-[#E3E9F0] rounded-xl cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={addEmailCandidates}
+              disabled={addingSending}
+              onChange={(e) => setAddEmailCandidates(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#0FA3A3] focus:ring-[#0FA3A3]"
+            />
+            <span className="space-y-0.5">
+              <span className="block text-xs font-semibold text-[#0B1F3A]">
+                Email the candidates about this opportunity
+              </span>
+              <span className="block text-[11px] text-[#5B6B7F]">
+                They will receive the company, role and deadline. The email goes out within about 5 minutes.
+              </span>
+            </span>
+          </label>
+
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
-              onClick={() => setAddModalOpen(false)}
+              onClick={handleCloseAddModal}
               disabled={addingSending}
               className="px-4 py-2 text-sm font-medium text-[#0B1F3A] bg-white border border-[#E3E9F0] rounded-lg hover:bg-[#F5F8FB]"
             >

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Info,
@@ -30,8 +30,14 @@ import {
   getDayOfWeekLabel,
   normalizeTimeInput,
   normalizeTimetableStatus,
+  sanitizeStoredSmeBatchTab,
   sortSessionsNewestFirst,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 import {
@@ -70,13 +76,42 @@ function getTodayIsoDate(): string {
   return `${y}-${m}-${d}`;
 }
 
+interface SmeSlotDraft {
+  open: boolean;
+  editingSlotId: string | null;
+  day: number;
+  start: string;
+  end: string;
+  link: string;
+}
+
+interface SmeLogSessionDraft {
+  date: string;
+  duration: string;
+  topic: string;
+}
+
+interface SmeEditSessionDraft {
+  editingSessionId: string;
+  date: string;
+  duration: string;
+  topic: string;
+}
+
 export function SmeBatchDetailView({
   batchId,
   userId,
   onBack,
   onBatchCodeLoaded,
 }: SmeBatchDetailViewProps) {
-  const [activeTab, setActiveTab] = useState<SmeBatchTab>('timetable');
+  const tabStorageKey = `de_sme_batch_tab_${batchId}`;
+  const slotDraftKey = `de_draft_sme_slot_${batchId}`;
+  const logSessionDraftKey = `de_draft_sme_log_session_${batchId}`;
+  const editSessionDraftKey = `de_draft_sme_edit_session_${batchId}`;
+
+  const [activeTab, setActiveTab] = useState<SmeBatchTab>(
+    () => sanitizeStoredSmeBatchTab(readSessionDraft<string>(tabStorageKey)) ?? 'timetable',
+  );
 
   const [batch, setBatch] = useState<Batch | null>(null);
   const [moduleInfo, setModuleInfo] = useState<Module | null>(null);
@@ -100,12 +135,27 @@ export function SmeBatchDetailView({
     message: string;
   } | null>(null);
 
-  const [slotModalOpen, setSlotModalOpen] = useState(false);
-  const [editingSlot, setEditingSlot] = useState<TimetableSlot | null>(null);
-  const [slotDayInput, setSlotDayInput] = useState<number>(1);
-  const [slotStartInput, setSlotStartInput] = useState('18:30');
-  const [slotEndInput, setSlotEndInput] = useState('20:00');
-  const [slotLinkInput, setSlotLinkInput] = useState('');
+  const initialSlotDraft = useRef<SmeSlotDraft | null>(
+    readSessionDraft<SmeSlotDraft>(slotDraftKey),
+  );
+  const [slotModalOpen, setSlotModalOpen] = useState(
+    () => Boolean(initialSlotDraft.current?.open),
+  );
+  const [editingSlotId, setEditingSlotId] = useState<string | null>(
+    () => initialSlotDraft.current?.editingSlotId ?? null,
+  );
+  const [slotDayInput, setSlotDayInput] = useState<number>(
+    () => initialSlotDraft.current?.day ?? 1,
+  );
+  const [slotStartInput, setSlotStartInput] = useState(
+    () => initialSlotDraft.current?.start ?? '18:30',
+  );
+  const [slotEndInput, setSlotEndInput] = useState(
+    () => initialSlotDraft.current?.end ?? '20:00',
+  );
+  const [slotLinkInput, setSlotLinkInput] = useState(
+    () => initialSlotDraft.current?.link ?? '',
+  );
   const [slotModalError, setSlotModalError] = useState<string | null>(null);
   const [slotSaving, setSlotSaving] = useState(false);
 
@@ -120,21 +170,39 @@ export function SmeBatchDetailView({
   const [optingOut, setOptingOut] = useState(false);
 
   // Sessions form, edit modal & delete confirmation
-  const [logDateInput, setLogDateInput] = useState(getTodayIsoDate);
-  const [logDurationInput, setLogDurationInput] = useState('90');
-  const [logTopicInput, setLogTopicInput] = useState('');
+  const initialLogDraft = useRef<SmeLogSessionDraft | null>(
+    readSessionDraft<SmeLogSessionDraft>(logSessionDraftKey),
+  );
+  const [logDateInput, setLogDateInput] = useState(
+    () => initialLogDraft.current?.date || getTodayIsoDate(),
+  );
+  const [logDurationInput, setLogDurationInput] = useState(
+    () => initialLogDraft.current?.duration ?? '90',
+  );
+  const [logTopicInput, setLogTopicInput] = useState(
+    () => initialLogDraft.current?.topic ?? '',
+  );
   const [loggingSession, setLoggingSession] = useState(false);
   const [sessionFeedback, setSessionFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
   } | null>(null);
 
-  const [editingSession, setEditingSession] = useState<ClassSession | null>(
-    null,
+  const initialEditSessDraft = useRef<SmeEditSessionDraft | null>(
+    readSessionDraft<SmeEditSessionDraft>(editSessionDraftKey),
   );
-  const [editSessDateInput, setEditSessDateInput] = useState('');
-  const [editSessDurationInput, setEditSessDurationInput] = useState('');
-  const [editSessTopicInput, setEditSessTopicInput] = useState('');
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(
+    () => initialEditSessDraft.current?.editingSessionId ?? null,
+  );
+  const [editSessDateInput, setEditSessDateInput] = useState(
+    () => initialEditSessDraft.current?.date ?? '',
+  );
+  const [editSessDurationInput, setEditSessDurationInput] = useState(
+    () => initialEditSessDraft.current?.duration ?? '',
+  );
+  const [editSessTopicInput, setEditSessTopicInput] = useState(
+    () => initialEditSessDraft.current?.topic ?? '',
+  );
   const [editSessError, setEditSessError] = useState<string | null>(null);
   const [editSessSaving, setEditSessSaving] = useState(false);
 
@@ -142,6 +210,79 @@ export function SmeBatchDetailView({
     null,
   );
   const [sessionDeleting, setSessionDeleting] = useState(false);
+
+  const onBatchCodeLoadedRef = useRef(onBatchCodeLoaded);
+  onBatchCodeLoadedRef.current = onBatchCodeLoaded;
+
+  const editingSlot = useMemo(
+    () =>
+      editingSlotId
+        ? slots.find((s) => s.id === editingSlotId) ?? null
+        : null,
+    [slots, editingSlotId],
+  );
+
+  const editingSession = useMemo(
+    () =>
+      editingSessionId
+        ? sessions.find((s) => s.id === editingSessionId) ?? null
+        : null,
+    [sessions, editingSessionId],
+  );
+
+  useEffect(() => {
+    writeSessionDraft(tabStorageKey, activeTab);
+  }, [tabStorageKey, activeTab]);
+
+  useEffect(() => {
+    if (slotModalOpen) {
+      writeSessionDraft<SmeSlotDraft>(slotDraftKey, {
+        open: true,
+        editingSlotId,
+        day: slotDayInput,
+        start: slotStartInput,
+        end: slotEndInput,
+        link: slotLinkInput,
+      });
+    } else {
+      clearSessionDraft(slotDraftKey);
+    }
+  }, [
+    slotDraftKey,
+    slotModalOpen,
+    editingSlotId,
+    slotDayInput,
+    slotStartInput,
+    slotEndInput,
+    slotLinkInput,
+  ]);
+
+  useEffect(() => {
+    writeSessionDraft<SmeLogSessionDraft>(logSessionDraftKey, {
+      date: logDateInput,
+      duration: logDurationInput,
+      topic: logTopicInput,
+    });
+  }, [logSessionDraftKey, logDateInput, logDurationInput, logTopicInput]);
+
+  useEffect(() => {
+    if (editingSessionId) {
+      writeSessionDraft<SmeEditSessionDraft>(editSessionDraftKey, {
+        editingSessionId,
+        date: editSessDateInput,
+        duration: editSessDurationInput,
+        topic: editSessTopicInput,
+      });
+    } else {
+      clearSessionDraft(editSessionDraftKey);
+    }
+  }, [
+    editSessionDraftKey,
+    editingSessionId,
+    editSessDateInput,
+    editSessDurationInput,
+    editSessTopicInput,
+  ]);
 
   const loadBatchWorkspace = useCallback(
     async (showSkeleton = true) => {
@@ -167,7 +308,7 @@ export function SmeBatchDetailView({
 
       const loadedBatch = batchData as Batch;
       setBatch(loadedBatch);
-      onBatchCodeLoaded?.(loadedBatch.batch_code);
+      onBatchCodeLoadedRef.current?.(loadedBatch.batch_code);
 
       // Strictly query candidates(id, candidate_code, full_name, status, batch_id) ONLY — never fees, PAN, or documents
       const [modRes, candRes, slotsRes, sessionsRes] = await Promise.all([
@@ -213,7 +354,7 @@ export function SmeBatchDetailView({
       );
       setLoading(false);
     },
-    [batchId, onBatchCodeLoaded],
+    [batchId],
   );
 
   useEffect(() => {
@@ -247,7 +388,7 @@ export function SmeBatchDetailView({
 
   // --- Timetable Slot Handlers ---
   const openAddSlotModal = (defaultDay = 1) => {
-    setEditingSlot(null);
+    setEditingSlotId(null);
     setSlotDayInput(defaultDay);
     setSlotStartInput('18:30');
     setSlotEndInput('20:00');
@@ -257,13 +398,19 @@ export function SmeBatchDetailView({
   };
 
   const openEditSlotModal = (slot: TimetableSlot) => {
-    setEditingSlot(slot);
+    setEditingSlotId(slot.id);
     setSlotDayInput(Number(slot.day_of_week) || 1);
     setSlotStartInput(normalizeTimeInput(slot.start_time) || '18:30');
     setSlotEndInput(normalizeTimeInput(slot.end_time) || '20:00');
     setSlotLinkInput(slot.meeting_link ?? '');
     setSlotModalError(null);
     setSlotModalOpen(true);
+  };
+
+  const closeSlotModal = () => {
+    setSlotModalOpen(false);
+    setEditingSlotId(null);
+    clearSessionDraft(slotDraftKey);
   };
 
   const handleSaveSlot = async (e: React.FormEvent) => {
@@ -287,7 +434,7 @@ export function SmeBatchDetailView({
     setSlotModalError(null);
     setTimetableFeedback(null);
 
-    if (editingSlot) {
+    if (editingSlotId) {
       const { error: updateErr } = await client
         .from('timetable_slots')
         .update({
@@ -297,7 +444,7 @@ export function SmeBatchDetailView({
           end_time: check.payload.end_time,
           meeting_link: check.payload.meeting_link,
         })
-        .eq('id', editingSlot.id);
+        .eq('id', editingSlotId);
 
       if (updateErr) {
         setSlotSaving(false);
@@ -307,7 +454,7 @@ export function SmeBatchDetailView({
 
       await loadBatchWorkspace(false);
       setSlotSaving(false);
-      setSlotModalOpen(false);
+      closeSlotModal();
       setTimetableFeedback({
         type: 'success',
         message: `${getDayOfWeekLabel(check.payload.day_of_week)} slot (${formatTimeRange12h(
@@ -328,7 +475,7 @@ export function SmeBatchDetailView({
 
       await loadBatchWorkspace(false);
       setSlotSaving(false);
-      setSlotModalOpen(false);
+      closeSlotModal();
       setTimetableFeedback({
         type: 'success',
         message: `Added ${getDayOfWeekLabel(check.payload.day_of_week)} slot (${formatTimeRange12h(
@@ -483,17 +630,22 @@ export function SmeBatchDetailView({
   };
 
   const openEditSessionModal = (sess: ClassSession) => {
-    setEditingSession(sess);
+    setEditingSessionId(sess.id);
     setEditSessDateInput(sess.session_date);
     setEditSessDurationInput(String(sess.duration_minutes));
     setEditSessTopicInput(sess.topic);
     setEditSessError(null);
   };
 
+  const closeEditSessionModal = () => {
+    setEditingSessionId(null);
+    clearSessionDraft(editSessionDraftKey);
+  };
+
   const handleSaveEditedSession = async (e: React.FormEvent) => {
     e.preventDefault();
     const client = supabase;
-    if (!client || !editingSession) return;
+    if (!client || !editingSessionId) return;
 
     const check = buildSessionPayload(batchId, userId, {
       session_date: editSessDateInput,
@@ -517,7 +669,7 @@ export function SmeBatchDetailView({
         duration_minutes: check.payload.duration_minutes,
         topic: check.payload.topic,
       })
-      .eq('id', editingSession.id)
+      .eq('id', editingSessionId)
       .eq('sme_id', userId);
 
     if (updateErr) {
@@ -528,7 +680,7 @@ export function SmeBatchDetailView({
 
     await loadBatchWorkspace(false);
     setEditSessSaving(false);
-    setEditingSession(null);
+    closeEditSessionModal();
     setSessionFeedback({
       type: 'success',
       message: `Updated session "${check.payload.topic}".`,
@@ -1181,8 +1333,8 @@ export function SmeBatchDetailView({
       {/* Add / Edit Timetable Slot Modal */}
       <Modal
         open={slotModalOpen}
-        onClose={() => !slotSaving && setSlotModalOpen(false)}
-        title={editingSlot ? 'Edit timetable slot' : 'Add timetable slot'}
+        onClose={() => !slotSaving && closeSlotModal()}
+        title={editingSlotId || editingSlot ? 'Edit timetable slot' : 'Add timetable slot'}
         description="Choose a weekday, class start/end times, and an https:// meeting URL."
       >
         <form onSubmit={handleSaveSlot} className="space-y-4" noValidate>
@@ -1277,7 +1429,7 @@ export function SmeBatchDetailView({
             <button
               type="button"
               disabled={slotSaving}
-              onClick={() => setSlotModalOpen(false)}
+              onClick={closeSlotModal}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >
               Cancel
@@ -1289,7 +1441,7 @@ export function SmeBatchDetailView({
             >
               {slotSaving
                 ? 'Saving…'
-                : editingSlot
+                : editingSlotId || editingSlot
                   ? 'Save Changes'
                   : 'Add Slot'}
             </button>
@@ -1299,8 +1451,8 @@ export function SmeBatchDetailView({
 
       {/* Edit Logged Session Modal */}
       <Modal
-        open={Boolean(editingSession)}
-        onClose={() => !editSessSaving && setEditingSession(null)}
+        open={Boolean(editingSessionId || editingSession)}
+        onClose={() => !editSessSaving && closeEditSessionModal()}
         title="Edit logged session"
         description="Update the date, duration, or topic for your completed class."
       >
@@ -1374,7 +1526,7 @@ export function SmeBatchDetailView({
             <button
               type="button"
               disabled={editSessSaving}
-              onClick={() => setEditingSession(null)}
+              onClick={closeEditSessionModal}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >
               Cancel

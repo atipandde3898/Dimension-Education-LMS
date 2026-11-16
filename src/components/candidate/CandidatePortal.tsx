@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import type {
   Batch,
@@ -28,6 +28,8 @@ import {
   isCandidatePortalBlocked,
   isMandatoryOnboardingIncomplete,
   maskPan,
+  sanitizeStoredCandidateSection,
+  sanitizeStoredOpportunitiesTab,
   sortCandidateOpportunitiesSoonestFirst,
 } from '../../utils/domain';
 import { ComingSoonScreen } from '../ComingSoonScreen';
@@ -54,15 +56,49 @@ interface CandidatePortalProps {
   loggingOut?: boolean;
 }
 
+function getNavStorageKey(userId: string) {
+  return `de_candidate_nav_${userId}`;
+}
+
+function readStoredCandidateNav(userId: string): {
+  section: CandidateSection | null;
+  opportunitiesTab: CandidateOpportunitiesTab | null;
+} {
+  try {
+    const raw = window.sessionStorage.getItem(getNavStorageKey(userId));
+    if (!raw) return { section: null, opportunitiesTab: null };
+    const parsed = JSON.parse(raw) as {
+      section?: string;
+      opportunitiesTab?: string;
+    };
+    return {
+      section: sanitizeStoredCandidateSection(parsed.section),
+      opportunitiesTab: sanitizeStoredOpportunitiesTab(parsed.opportunitiesTab),
+    };
+  } catch {
+    return { section: null, opportunitiesTab: null };
+  }
+}
+
 export function CandidatePortal({
   userId,
   profile,
   onLogout,
   loggingOut = false,
 }: CandidatePortalProps) {
-  const [activeSection, setActiveSection] = useState<CandidateSection>('home');
+  const initialStoredNav = readStoredCandidateNav(userId);
+  const hasStoredSectionRef = useRef<boolean>(
+    Boolean(initialStoredNav.section),
+  );
+  const hasCheckedMandatoryRedirectRef = useRef<boolean>(false);
+
+  const [activeSection, setActiveSection] = useState<CandidateSection>(
+    () => initialStoredNav.section ?? 'home',
+  );
   const [opportunitiesTab, setOpportunitiesTab] =
-    useState<CandidateOpportunitiesTab>('open');
+    useState<CandidateOpportunitiesTab>(
+      () => initialStoredNav.opportunitiesTab ?? 'open',
+    );
   const [candidate, setCandidate] = useState<Candidate | null>(null);
   const [overview, setOverview] = useState<CandidateOverview | null>(null);
   const [documents, setDocuments] = useState<CandidateDocument[]>([]);
@@ -73,8 +109,6 @@ export function CandidatePortal({
   const [work, setWork] = useState<CandidateWork | null>(null);
   const [cv, setCv] = useState<CandidateCv | null>(null);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
-  const [hasCheckedMandatoryRedirect, setHasCheckedMandatoryRedirect] =
-    useState(false);
 
   // Fee & payment workspace state
   const [feePlan, setFeePlan] = useState<FeePlan | null>(null);
@@ -394,7 +428,7 @@ export function CandidatePortal({
       }
 
       // Mandatory redirect rule: Until profile photo, consents, education, work, and CV are all completed,
-      // redirect to onboarding right after login.
+      // redirect to onboarding right after login (unless user already navigated during this tab session).
       const mandatoryIncomplete = isMandatoryOnboardingIncomplete(
         loadedOnboarding,
         loadedDocs,
@@ -404,10 +438,14 @@ export function CandidatePortal({
           hasCv: Boolean(loadedCv),
         },
       );
-      if (mandatoryIncomplete && !hasCheckedMandatoryRedirect) {
+      if (
+        mandatoryIncomplete &&
+        !hasCheckedMandatoryRedirectRef.current &&
+        !hasStoredSectionRef.current
+      ) {
         setActiveSection('onboarding');
-        setHasCheckedMandatoryRedirect(true);
       }
+      hasCheckedMandatoryRedirectRef.current = true;
 
       const panRecord = panRes.data as CandidatePan | null;
       // Never store unmasked PAN in state
@@ -415,12 +453,35 @@ export function CandidatePortal({
       setLoading(false);
       setRefreshing(false);
     },
-    [userId, hasCheckedMandatoryRedirect],
+    [userId],
   );
 
   useEffect(() => {
     void loadCandidateWorkspace(true);
   }, [loadCandidateWorkspace]);
+
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(
+        getNavStorageKey(userId),
+        JSON.stringify({
+          section: activeSection,
+          opportunitiesTab,
+        }),
+      );
+    } catch {
+      // Ignore storage quota or private mode failures
+    }
+  }, [userId, activeSection, opportunitiesTab]);
+
+  const handleCandidateLogout = useCallback(() => {
+    try {
+      window.sessionStorage.removeItem(getNavStorageKey(userId));
+    } catch {
+      // Ignore storage errors
+    }
+    onLogout();
+  }, [userId, onLogout]);
 
   const isTimetableLocked = isMandatoryOnboardingIncomplete(
     onboardingStatus,
@@ -454,7 +515,7 @@ export function CandidatePortal({
         profile={profile}
         userEmail={profile.email}
         mode="inactive"
-        onLogout={onLogout}
+        onLogout={handleCandidateLogout}
         loggingOut={loggingOut}
       />
     );
@@ -474,7 +535,7 @@ export function CandidatePortal({
       candidateCode={candidate?.candidate_code}
       activeSection={activeSection}
       onNavigate={handleNavigateSection}
-      onLogout={onLogout}
+      onLogout={handleCandidateLogout}
       loggingOut={loggingOut}
       avatarUrl={avatarUrl}
       isTimetableLocked={isTimetableLocked}

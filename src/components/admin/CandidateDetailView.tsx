@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -46,6 +46,11 @@ import {
   maskPan,
   parseFunctionsError,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import {
   DocumentPreviewModal,
@@ -92,9 +97,14 @@ export function CandidateDetailView({
   const [maskedPan, setMaskedPan] = useState<string | null>(null);
   const [activeCounsellors, setActiveCounsellors] = useState<Profile[]>([]);
 
+  const editOpenKey = `de_draft_cand_detail_edit_${candidateId}`;
+  const certDraftKey = `de_draft_cand_cert_${candidateId}`;
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [editOpen, setEditOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(() =>
+    Boolean(readSessionDraft<boolean>(editOpenKey)),
+  );
 
   // Profile photo, Education, Work, CV & Consent state
   const [profilePhotoUrl, setProfilePhotoUrl] = useState<string | null>(null);
@@ -118,12 +128,25 @@ export function CandidateDetailView({
   const [confirmDropOpen, setConfirmDropOpen] = useState(false);
 
   // Certification code state
-  const [certCode, setCertCode] = useState('');
+  const [certCode, setCertCode] = useState(
+    () => readSessionDraft<string>(certDraftKey) ?? '',
+  );
+  const certDirtyRef = useRef(readSessionDraft<string>(certDraftKey) !== null);
+  const onCandidateCodeLoadedRef = useRef(onCandidateCodeLoaded);
+  onCandidateCodeLoadedRef.current = onCandidateCodeLoaded;
   const [savingCertCode, setSavingCertCode] = useState(false);
   const [certFeedback, setCertFeedback] = useState<{
     type: 'error' | 'success';
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (editOpen) {
+      writeSessionDraft(editOpenKey, true);
+    } else {
+      clearSessionDraft(editOpenKey);
+    }
+  }, [editOpenKey, editOpen]);
 
   // Danger zone / delete candidate state
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -258,9 +281,11 @@ export function CandidateDetailView({
       const loadedDocs = (docsRes.data as CandidateDocument[] | null) ?? [];
       setOverview(loadedOverview);
       setCandidateRecord(loadedCand);
-      setCertCode(
-        loadedCand?.certification_code ?? loadedOverview.certification_code ?? '',
-      );
+      if (!certDirtyRef.current) {
+        setCertCode(
+          loadedCand?.certification_code ?? loadedOverview.certification_code ?? '',
+        );
+      }
       setDocuments(loadedDocs);
       setEducation(
         eduRes.error
@@ -295,10 +320,10 @@ export function CandidateDetailView({
         setProfilePhotoUrl(null);
       }
 
-      onCandidateCodeLoaded?.(loadedOverview.candidate_code);
+      onCandidateCodeLoadedRef.current?.(loadedOverview.candidate_code);
       setLoading(false);
     },
-    [candidateId, onCandidateCodeLoaded],
+    [candidateId],
   );
 
   useEffect(() => {
@@ -325,6 +350,11 @@ export function CandidateDetailView({
         message: formatDbError(updateErr),
       });
       return;
+    }
+
+    if (nextStatus !== 'certified') {
+      certDirtyRef.current = false;
+      clearSessionDraft(certDraftKey);
     }
 
     setStatusFeedback({
@@ -378,6 +408,8 @@ export function CandidateDetailView({
       return;
     }
 
+    certDirtyRef.current = false;
+    clearSessionDraft(certDraftKey);
     setCertFeedback({
       type: 'success',
       message: trimmed
@@ -788,7 +820,10 @@ export function CandidateDetailView({
                   value={certCode}
                   disabled={savingCertCode}
                   onChange={(e) => {
-                    setCertCode(e.target.value);
+                    const next = e.target.value;
+                    certDirtyRef.current = true;
+                    writeSessionDraft(certDraftKey, next);
+                    setCertCode(next);
                     if (certFeedback) setCertFeedback(null);
                   }}
                   className="w-full px-3.5 py-2 text-sm font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"

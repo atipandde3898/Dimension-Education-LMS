@@ -8,7 +8,9 @@ import type {
 import {
   computeCounsellorPortfolioMetrics,
   formatDbError,
+  sanitizeStoredCounsellorSection,
 } from '../../utils/domain';
+import { readSessionDraft, writeSessionDraft } from '../../utils/formDraft';
 import { CounsellorCandidateDetailView } from './CounsellorCandidateDetailView';
 import { CounsellorCandidatesView } from './CounsellorCandidatesView';
 import { CounsellorHomeView } from './CounsellorHomeView';
@@ -25,20 +27,39 @@ interface CounsellorPortalProps {
   loggingOut?: boolean;
 }
 
+interface StoredCounsellorNav {
+  activeSection: CounsellorSection;
+  selectedCandidateId: string | null;
+  selectedCandidateCode: string | null;
+  initialOverdueFilter: boolean;
+}
+
+function getCounsellorNavKey(userId: string) {
+  return `de_counsellor_nav_${userId}`;
+}
+
 export function CounsellorPortal({
   userId,
   profile,
   onLogout,
   loggingOut = false,
 }: CounsellorPortalProps) {
-  const [activeSection, setActiveSection] = useState<CounsellorSection>('home');
+  const initialNav = useMemo(
+    () => readSessionDraft<StoredCounsellorNav>(getCounsellorNavKey(userId)),
+    [userId],
+  );
+  const [activeSection, setActiveSection] = useState<CounsellorSection>(
+    () => sanitizeStoredCounsellorSection(initialNav?.activeSection) ?? 'home',
+  );
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(
-    null,
+    () => initialNav?.selectedCandidateId ?? null,
   );
   const [selectedCandidateCode, setSelectedCandidateCode] = useState<
     string | null
-  >(null);
-  const [initialOverdueFilter, setInitialOverdueFilter] = useState(false);
+  >(() => initialNav?.selectedCandidateCode ?? null);
+  const [initialOverdueFilter, setInitialOverdueFilter] = useState<boolean>(
+    () => Boolean(initialNav?.initialOverdueFilter),
+  );
 
   const [candidates, setCandidates] = useState<CandidateOverview[]>([]);
   const [installments, setInstallments] = useState<
@@ -47,11 +68,27 @@ export function CounsellorPortal({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadPortfolio = useCallback(async () => {
-    const client = supabase;
-    if (!client) return;
-    setLoading(true);
-    setError(null);
+  useEffect(() => {
+    writeSessionDraft<StoredCounsellorNav>(getCounsellorNavKey(userId), {
+      activeSection,
+      selectedCandidateId,
+      selectedCandidateCode,
+      initialOverdueFilter,
+    });
+  }, [
+    userId,
+    activeSection,
+    selectedCandidateId,
+    selectedCandidateCode,
+    initialOverdueFilter,
+  ]);
+
+  const loadPortfolio = useCallback(
+    async (showSkeleton = true) => {
+      const client = supabase;
+      if (!client) return;
+      if (showSkeleton) setLoading(true);
+      setError(null);
 
     // Explicitly scope to candidates where counsellor_id = userId in addition to RLS
     const { data: ownRows, error: ownErr } = await client
@@ -110,7 +147,7 @@ export function CounsellorPortal({
   }, [userId]);
 
   useEffect(() => {
-    void loadPortfolio();
+    void loadPortfolio(true);
   }, [loadPortfolio]);
 
   const metrics = useMemo(
@@ -161,7 +198,7 @@ export function CounsellorPortal({
           metrics={metrics}
           loading={loading}
           error={error}
-          onRefresh={() => void loadPortfolio()}
+          onRefresh={() => void loadPortfolio(false)}
           onOpenCandidates={(opts) => {
             setInitialOverdueFilter(Boolean(opts?.overdueOnly));
             setSelectedCandidateId(null);

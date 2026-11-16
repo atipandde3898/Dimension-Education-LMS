@@ -18,31 +18,113 @@ import {
   EDUCATION_OPTION_CATEGORY_CONFIG,
   formatDbError,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { Modal } from '../ui/Modal';
 import { EmptyState, ErrorState, TableSkeleton } from '../ui/States';
 
+const EDU_CATEGORY_KEY = 'de_admin_edu_category';
+const EDU_ADD_DRAFT_KEY = 'de_draft_edu_add';
+const EDU_EDIT_DRAFT_KEY = 'de_draft_edu_edit';
+
+interface EduAddDraft {
+  value: string;
+  sortOrder: number;
+  active: boolean;
+}
+
+interface EduEditDraft {
+  id: string;
+  value: string;
+  sortOrder: number;
+  active: boolean;
+}
+
+function sanitizeEduCategory(val: string | null): EducationOptionCategory {
+  if (
+    val &&
+    (EDUCATION_OPTION_CATEGORIES as readonly string[]).includes(val)
+  ) {
+    return val as EducationOptionCategory;
+  }
+  return 'diploma_stream';
+}
+
 export function EducationListsView() {
   const [activeCategory, setActiveCategory] =
-    useState<EducationOptionCategory>('diploma_stream');
+    useState<EducationOptionCategory>(() =>
+      sanitizeEduCategory(readSessionDraft<string>(EDU_CATEGORY_KEY)),
+    );
   const [items, setItems] = useState<EducationOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
 
   // Modals state
-  const [addModalOpen, setAddModalOpen] = useState(false);
-  const [newValue, setNewValue] = useState('');
-  const [newSortOrder, setNewSortOrder] = useState<number>(10);
-  const [newActive, setNewActive] = useState(true);
+  const initialAddDraft = readSessionDraft<EduAddDraft>(EDU_ADD_DRAFT_KEY);
+  const [addModalOpen, setAddModalOpen] = useState(() => Boolean(initialAddDraft));
+  const [newValue, setNewValue] = useState(() => initialAddDraft?.value ?? '');
+  const [newSortOrder, setNewSortOrder] = useState<number>(
+    () => initialAddDraft?.sortOrder ?? 10,
+  );
+  const [newActive, setNewActive] = useState(
+    () => initialAddDraft?.active ?? true,
+  );
   const [savingAdd, setSavingAdd] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
 
-  const [editItem, setEditItem] = useState<EducationOption | null>(null);
-  const [editValue, setEditValue] = useState('');
-  const [editSortOrder, setEditSortOrder] = useState<number>(10);
-  const [editActive, setEditActive] = useState(true);
+  const initialEditDraft = readSessionDraft<EduEditDraft>(EDU_EDIT_DRAFT_KEY);
+  const [editItemId, setEditItemId] = useState<string | null>(
+    () => initialEditDraft?.id ?? null,
+  );
+  const [editValue, setEditValue] = useState(
+    () => initialEditDraft?.value ?? '',
+  );
+  const [editSortOrder, setEditSortOrder] = useState<number>(
+    () => initialEditDraft?.sortOrder ?? 10,
+  );
+  const [editActive, setEditActive] = useState(
+    () => initialEditDraft?.active ?? true,
+  );
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+
+  const editItem = useMemo(
+    () => (editItemId ? items.find((it) => it.id === editItemId) ?? null : null),
+    [items, editItemId],
+  );
+
+  useEffect(() => {
+    writeSessionDraft(EDU_CATEGORY_KEY, activeCategory);
+  }, [activeCategory]);
+
+  useEffect(() => {
+    if (addModalOpen) {
+      writeSessionDraft<EduAddDraft>(EDU_ADD_DRAFT_KEY, {
+        value: newValue,
+        sortOrder: newSortOrder,
+        active: newActive,
+      });
+    } else {
+      clearSessionDraft(EDU_ADD_DRAFT_KEY);
+    }
+  }, [addModalOpen, newValue, newSortOrder, newActive]);
+
+  useEffect(() => {
+    if (editItemId) {
+      writeSessionDraft<EduEditDraft>(EDU_EDIT_DRAFT_KEY, {
+        id: editItemId,
+        value: editValue,
+        sortOrder: editSortOrder,
+        active: editActive,
+      });
+    } else {
+      clearSessionDraft(EDU_EDIT_DRAFT_KEY);
+    }
+  }, [editItemId, editValue, editSortOrder, editActive]);
 
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
@@ -146,6 +228,7 @@ export function EducationListsView() {
     }
 
     setAddModalOpen(false);
+    clearSessionDraft(EDU_ADD_DRAFT_KEY);
     setFeedback({
       type: 'success',
       message: `Added "${trimmed}" to ${EDUCATION_OPTION_CATEGORY_CONFIG[activeCategory].label}.`,
@@ -154,7 +237,7 @@ export function EducationListsView() {
   };
 
   const handleOpenEdit = (it: EducationOption) => {
-    setEditItem(it);
+    setEditItemId(it.id);
     setEditValue(it.value);
     setEditSortOrder(it.sort_order);
     setEditActive(it.active);
@@ -192,7 +275,8 @@ export function EducationListsView() {
       return;
     }
 
-    setEditItem(null);
+    setEditItemId(null);
+    clearSessionDraft(EDU_EDIT_DRAFT_KEY);
     setFeedback({
       type: 'success',
       message: `Updated "${trimmed}".`,
@@ -478,7 +562,12 @@ export function EducationListsView() {
       {/* Add Modal */}
       <Modal
         open={addModalOpen}
-        onClose={() => !savingAdd && setAddModalOpen(false)}
+        onClose={() => {
+          if (!savingAdd) {
+            setAddModalOpen(false);
+            clearSessionDraft(EDU_ADD_DRAFT_KEY);
+          }
+        }}
         title={`Add ${activeConfig.singular}`}
         description={`Add a new standard choice to the ${activeConfig.label.toLowerCase()} dropdown.`}
       >
@@ -556,7 +645,10 @@ export function EducationListsView() {
             <button
               type="button"
               disabled={savingAdd}
-              onClick={() => setAddModalOpen(false)}
+              onClick={() => {
+                setAddModalOpen(false);
+                clearSessionDraft(EDU_ADD_DRAFT_KEY);
+              }}
               className="px-4 py-2 text-sm font-medium text-[#0B1F3A] bg-white border border-[#E3E9F0] rounded-lg hover:bg-[#F5F8FB]"
             >
               Cancel
@@ -575,7 +667,12 @@ export function EducationListsView() {
       {/* Edit Modal */}
       <Modal
         open={Boolean(editItem)}
-        onClose={() => !savingEdit && setEditItem(null)}
+        onClose={() => {
+          if (!savingEdit) {
+            setEditItemId(null);
+            clearSessionDraft(EDU_EDIT_DRAFT_KEY);
+          }
+        }}
         title={`Edit ${activeConfig.singular}`}
         description="Update the displayed label, ordering, or activation status."
       >
@@ -646,7 +743,10 @@ export function EducationListsView() {
             <button
               type="button"
               disabled={savingEdit}
-              onClick={() => setEditItem(null)}
+              onClick={() => {
+                setEditItemId(null);
+                clearSessionDraft(EDU_EDIT_DRAFT_KEY);
+              }}
               className="px-4 py-2 text-sm font-medium text-[#0B1F3A] bg-white border border-[#E3E9F0] rounded-lg hover:bg-[#F5F8FB]"
             >
               Cancel

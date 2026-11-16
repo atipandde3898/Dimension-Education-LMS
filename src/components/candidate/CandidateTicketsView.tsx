@@ -15,6 +15,10 @@ import {
   formatTicketDateTime,
   getTicketCategoryLabel,
 } from '../../utils/domain';
+import {
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { EmptyState, TableSkeleton } from '../ui/States';
 import { TicketCategoryBadge, TicketStatusBadge } from '../ui/TicketWidgets';
 import { CandidateRaiseTicketModal } from './CandidateRaiseTicketModal';
@@ -25,21 +29,38 @@ interface CandidateTicketsViewProps {
   candidateCode?: string | null;
 }
 
+interface CandidateTicketsUiDraft {
+  selectedTicketId: string | null;
+  raiseModalOpen: boolean;
+}
+
 export function CandidateTicketsView({
   candidateId,
   candidateCode,
 }: CandidateTicketsViewProps) {
+  const uiDraftKey = `de_cand_tickets_ui_${candidateId}`;
   const [tickets, setTickets] = useState<TicketOverview[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   // Selected ticket for detail page
-  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(
+    () => readSessionDraft<CandidateTicketsUiDraft>(uiDraftKey)?.selectedTicketId ?? null,
+  );
 
   // Search & filter
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [raiseModalOpen, setRaiseModalOpen] = useState(false);
+  const [raiseModalOpen, setRaiseModalOpen] = useState(
+    () => Boolean(readSessionDraft<CandidateTicketsUiDraft>(uiDraftKey)?.raiseModalOpen),
+  );
+
+  useEffect(() => {
+    writeSessionDraft<CandidateTicketsUiDraft>(uiDraftKey, {
+      selectedTicketId,
+      raiseModalOpen,
+    });
+  }, [uiDraftKey, selectedTicketId, raiseModalOpen]);
 
   const loadTickets = useCallback(
     async (showSkeleton = true) => {

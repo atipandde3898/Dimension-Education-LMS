@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Briefcase, CheckCircle2, Clock, Trash2, X } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type {
@@ -11,6 +11,11 @@ import {
   formatHandoverStatusText,
   formatLocalIsoDate,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { ErrorState } from '../ui/States';
 
@@ -26,6 +31,12 @@ interface CandidatePlacementSectionProps {
   onHandoverUpdated?: () => void;
 }
 
+interface PlacementHandoverDraft {
+  handoverDate: string;
+  memberId: string;
+  notes: string;
+}
+
 export function CandidatePlacementSection({
   candidateId,
   adminUserId,
@@ -33,17 +44,26 @@ export function CandidatePlacementSection({
   overviewHandover,
   onHandoverUpdated,
 }: CandidatePlacementSectionProps) {
+  const draftKey = `de_draft_handover_${candidateId}`;
   const [handover, setHandover] = useState<PlacementHandover | null>(null);
   const [members, setMembers] = useState<PlacementMember[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Form inputs
-  const [handoverDateInput, setHandoverDateInput] = useState(() =>
-    formatLocalIsoDate(),
+  const initialDraft = useRef<PlacementHandoverDraft | null>(
+    readSessionDraft<PlacementHandoverDraft>(draftKey),
   );
-  const [memberIdInput, setMemberIdInput] = useState('');
-  const [notesInput, setNotesInput] = useState('');
+  const isDirtyRef = useRef(Boolean(initialDraft.current));
+  const [handoverDateInput, setHandoverDateInput] = useState(
+    () => initialDraft.current?.handoverDate || formatLocalIsoDate(),
+  );
+  const [memberIdInput, setMemberIdInput] = useState(
+    () => initialDraft.current?.memberId ?? '',
+  );
+  const [notesInput, setNotesInput] = useState(
+    () => initialDraft.current?.notes ?? '',
+  );
 
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -52,6 +72,16 @@ export function CandidatePlacementSection({
     type: 'error' | 'success';
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (isDirtyRef.current) {
+      writeSessionDraft<PlacementHandoverDraft>(draftKey, {
+        handoverDate: handoverDateInput,
+        memberId: memberIdInput,
+        notes: notesInput,
+      });
+    }
+  }, [draftKey, handoverDateInput, memberIdInput, notesInput]);
 
   const loadPlacementData = useCallback(
     async (showSkeleton = true) => {
@@ -92,15 +122,17 @@ export function CandidatePlacementSection({
       setHandover(loadedHandover);
       setMembers(loadedMembers);
 
-      if (loadedHandover) {
-        setHandoverDateInput(loadedHandover.handover_date);
-        setMemberIdInput(loadedHandover.placement_member_id);
-        setNotesInput(loadedHandover.notes ?? '');
-      } else {
-        const firstActive = loadedMembers.find((m) => m.active);
-        setHandoverDateInput(formatLocalIsoDate());
-        setMemberIdInput(firstActive?.id ?? '');
-        setNotesInput('');
+      if (!isDirtyRef.current) {
+        if (loadedHandover) {
+          setHandoverDateInput(loadedHandover.handover_date);
+          setMemberIdInput(loadedHandover.placement_member_id);
+          setNotesInput(loadedHandover.notes ?? '');
+        } else {
+          const firstActive = loadedMembers.find((m) => m.active);
+          setHandoverDateInput(formatLocalIsoDate());
+          setMemberIdInput(firstActive?.id ?? '');
+          setNotesInput('');
+        }
       }
 
       setLoading(false);
@@ -185,6 +217,8 @@ export function CandidatePlacementSection({
       return;
     }
 
+    isDirtyRef.current = false;
+    clearSessionDraft(draftKey);
     setFeedback({
       type: 'success',
       message: handover
@@ -215,6 +249,8 @@ export function CandidatePlacementSection({
       return;
     }
 
+    isDirtyRef.current = false;
+    clearSessionDraft(draftKey);
     setFeedback({
       type: 'success',
       message: 'Placement handover record removed.',
@@ -323,7 +359,10 @@ export function CandidatePlacementSection({
                 type="date"
                 required
                 value={handoverDateInput}
-                onChange={(e) => setHandoverDateInput(e.target.value)}
+                onChange={(e) => {
+                  isDirtyRef.current = true;
+                  setHandoverDateInput(e.target.value);
+                }}
                 disabled={saving || removing}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600 disabled:opacity-50"
               />
@@ -340,7 +379,10 @@ export function CandidatePlacementSection({
                 id="placement-member-select"
                 required
                 value={memberIdInput}
-                onChange={(e) => setMemberIdInput(e.target.value)}
+                onChange={(e) => {
+                  isDirtyRef.current = true;
+                  setMemberIdInput(e.target.value);
+                }}
                 disabled={
                   saving || removing || selectableMembers.length === 0
                 }
@@ -368,7 +410,10 @@ export function CandidatePlacementSection({
               id="placement-handover-notes"
               rows={3}
               value={notesInput}
-              onChange={(e) => setNotesInput(e.target.value)}
+              onChange={(e) => {
+                isDirtyRef.current = true;
+                setNotesInput(e.target.value);
+              }}
               disabled={saving || removing}
               placeholder="Mock interview readiness, preferred locations, project highlights…"
               className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 disabled:opacity-50"

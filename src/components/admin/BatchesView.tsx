@@ -9,6 +9,11 @@ import {
   formatDbError,
   getTimetableStatusLabel,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { Modal } from '../ui/Modal';
 import {
   EmptyState,
@@ -31,7 +36,23 @@ interface BatchesViewProps {
   onSelectBatch: (batchId: string) => void;
 }
 
+const BATCH_CREATE_DRAFT_KEY = 'de_draft_batch_create';
+
+interface BatchCreateDraft {
+  open: boolean;
+  moduleId: string;
+  mode: 'online' | 'offline';
+  startDate: string;
+  endDate: string;
+  location: string;
+}
+
 export function BatchesView({ onSelectBatch }: BatchesViewProps) {
+  const initialCreateDraft = useMemo(
+    () => readSessionDraft<BatchCreateDraft>(BATCH_CREATE_DRAFT_KEY),
+    [],
+  );
+
   const [batches, setBatches] = useState<Batch[]>([]);
   const [modules, setModules] = useState<Module[]>([]);
   const [loading, setLoading] = useState(true);
@@ -44,13 +65,25 @@ export function BatchesView({ onSelectBatch }: BatchesViewProps) {
     dir: 'desc',
   });
 
-  // Create Batch modal state
-  const [createOpen, setCreateOpen] = useState(false);
-  const [moduleId, setModuleId] = useState('');
-  const [mode, setMode] = useState<'online' | 'offline'>('online');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const [location, setLocation] = useState('');
+  // Create Batch modal state (restored from sessionStorage if open)
+  const [createOpen, setCreateOpen] = useState<boolean>(
+    () => Boolean(initialCreateDraft?.open),
+  );
+  const [moduleId, setModuleId] = useState<string>(
+    () => initialCreateDraft?.moduleId ?? '',
+  );
+  const [mode, setMode] = useState<'online' | 'offline'>(
+    () => initialCreateDraft?.mode ?? 'online',
+  );
+  const [startDate, setStartDate] = useState<string>(
+    () => initialCreateDraft?.startDate ?? '',
+  );
+  const [endDate, setEndDate] = useState<string>(
+    () => initialCreateDraft?.endDate ?? '',
+  );
+  const [location, setLocation] = useState<string>(
+    () => initialCreateDraft?.location ?? '',
+  );
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -60,9 +93,24 @@ export function BatchesView({ onSelectBatch }: BatchesViewProps) {
     batch_code: string;
   } | null>(null);
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
+    if (createOpen) {
+      writeSessionDraft<BatchCreateDraft>(BATCH_CREATE_DRAFT_KEY, {
+        open: true,
+        moduleId,
+        mode,
+        startDate,
+        endDate,
+        location,
+      });
+    } else {
+      clearSessionDraft(BATCH_CREATE_DRAFT_KEY);
+    }
+  }, [createOpen, moduleId, mode, startDate, endDate, location]);
+
+  const loadData = useCallback(async (showSkeleton = true) => {
     if (!supabase) return;
-    setLoading(true);
+    if (showSkeleton) setLoading(true);
     setError(null);
 
     const [batchRes, modRes] = await Promise.all([
@@ -86,7 +134,7 @@ export function BatchesView({ onSelectBatch }: BatchesViewProps) {
   }, []);
 
   useEffect(() => {
-    loadData();
+    void loadData(true);
   }, [loadData]);
 
   const moduleMap = useMemo(() => {
@@ -185,9 +233,10 @@ export function BatchesView({ onSelectBatch }: BatchesViewProps) {
       return;
     }
 
+    clearSessionDraft(BATCH_CREATE_DRAFT_KEY);
     setCreateOpen(false);
     setCreatedBatch({ id: data.id, batch_code: data.batch_code });
-    await loadData();
+    await loadData(false);
   };
 
   const handleSort = (field: SortField) => {
@@ -273,7 +322,7 @@ export function BatchesView({ onSelectBatch }: BatchesViewProps) {
         <ErrorState
           title="Could not load batches"
           message={error}
-          onRetry={loadData}
+          onRetry={() => void loadData(true)}
         />
       ) : visibleBatches.length === 0 ? (
         <EmptyState

@@ -3,6 +3,11 @@ import { ArrowRight, Plus, RefreshCw, Search } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type { Module, Program, SortDirection } from '../../types/database';
 import { filterAndSortRows, formatDbError } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 import {
@@ -11,6 +16,24 @@ import {
   SortableHeader,
   TableSkeleton,
 } from '../ui/States';
+
+const PROGRAM_DRAFT_KEY = 'de_draft_catalog_program';
+const MODULE_DRAFT_KEY = 'de_draft_catalog_module';
+
+interface ProgramDraft {
+  mode: 'add' | 'edit';
+  editingId: string | null;
+  name: string;
+  active: boolean;
+}
+
+interface ModuleDraft {
+  mode: 'add' | 'edit';
+  editingId: string | null;
+  code: string;
+  name: string;
+  active: boolean;
+}
 
 type StatusFilter = 'all' | 'active' | 'inactive';
 
@@ -45,21 +68,37 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
   }>({ field: 'code', dir: 'asc' });
 
   // Program modal
-  const [programModal, setProgramModal] = useState<{
-    open: boolean;
-    editing: Program | null;
-  }>({ open: false, editing: null });
-  const [programName, setProgramName] = useState('');
-  const [programActive, setProgramActive] = useState(true);
+  const initialProgramDraft = readSessionDraft<ProgramDraft>(PROGRAM_DRAFT_KEY);
+  const [programModalOpen, setProgramModalOpen] = useState(
+    () => Boolean(initialProgramDraft),
+  );
+  const [editingProgramId, setEditingProgramId] = useState<string | null>(
+    () => (initialProgramDraft?.mode === 'edit' ? initialProgramDraft.editingId : null),
+  );
+  const [programName, setProgramName] = useState(
+    () => initialProgramDraft?.name ?? '',
+  );
+  const [programActive, setProgramActive] = useState(
+    () => initialProgramDraft?.active ?? true,
+  );
 
   // Module modal
-  const [moduleModal, setModuleModal] = useState<{
-    open: boolean;
-    editing: Module | null;
-  }>({ open: false, editing: null });
-  const [moduleCode, setModuleCode] = useState('');
-  const [moduleName, setModuleName] = useState('');
-  const [moduleActive, setModuleActive] = useState(true);
+  const initialModuleDraft = readSessionDraft<ModuleDraft>(MODULE_DRAFT_KEY);
+  const [moduleModalOpen, setModuleModalOpen] = useState(
+    () => Boolean(initialModuleDraft),
+  );
+  const [editingModuleId, setEditingModuleId] = useState<string | null>(
+    () => (initialModuleDraft?.mode === 'edit' ? initialModuleDraft.editingId : null),
+  );
+  const [moduleCode, setModuleCode] = useState(
+    () => initialModuleDraft?.code ?? '',
+  );
+  const [moduleName, setModuleName] = useState(
+    () => initialModuleDraft?.name ?? '',
+  );
+  const [moduleActive, setModuleActive] = useState(
+    () => initialModuleDraft?.active ?? true,
+  );
 
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -82,10 +121,53 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const loadAll = useCallback(async () => {
+  const editingProgram = useMemo(
+    () =>
+      editingProgramId
+        ? programs.find((p) => p.id === editingProgramId) ?? null
+        : null,
+    [programs, editingProgramId],
+  );
+
+  const editingModule = useMemo(
+    () =>
+      editingModuleId
+        ? modules.find((m) => m.id === editingModuleId) ?? null
+        : null,
+    [modules, editingModuleId],
+  );
+
+  useEffect(() => {
+    if (programModalOpen) {
+      writeSessionDraft<ProgramDraft>(PROGRAM_DRAFT_KEY, {
+        mode: editingProgramId ? 'edit' : 'add',
+        editingId: editingProgramId,
+        name: programName,
+        active: programActive,
+      });
+    } else {
+      clearSessionDraft(PROGRAM_DRAFT_KEY);
+    }
+  }, [programModalOpen, editingProgramId, programName, programActive]);
+
+  useEffect(() => {
+    if (moduleModalOpen) {
+      writeSessionDraft<ModuleDraft>(MODULE_DRAFT_KEY, {
+        mode: editingModuleId ? 'edit' : 'add',
+        editingId: editingModuleId,
+        code: moduleCode,
+        name: moduleName,
+        active: moduleActive,
+      });
+    } else {
+      clearSessionDraft(MODULE_DRAFT_KEY);
+    }
+  }, [moduleModalOpen, editingModuleId, moduleCode, moduleName, moduleActive]);
+
+  const loadAll = useCallback(async (showSkeleton = true) => {
     const client = supabase;
     if (!client) return;
-    setLoading(true);
+    if (showSkeleton) setLoading(true);
     setError(null);
 
     const [progRes, modRes] = await Promise.all([
@@ -105,7 +187,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
   }, []);
 
   useEffect(() => {
-    void loadAll();
+    void loadAll(true);
   }, [loadAll]);
 
   const visiblePrograms = useMemo(() => {
@@ -148,32 +230,36 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
 
   const openAddProgram = () => {
     setFormError(null);
+    setEditingProgramId(null);
     setProgramName('');
     setProgramActive(true);
-    setProgramModal({ open: true, editing: null });
+    setProgramModalOpen(true);
   };
 
   const openEditProgram = (program: Program) => {
     setFormError(null);
+    setEditingProgramId(program.id);
     setProgramName(program.name ?? '');
     setProgramActive(program.active);
-    setProgramModal({ open: true, editing: program });
+    setProgramModalOpen(true);
   };
 
   const openAddModule = () => {
     setFormError(null);
+    setEditingModuleId(null);
     setModuleCode('');
     setModuleName('');
     setModuleActive(true);
-    setModuleModal({ open: true, editing: null });
+    setModuleModalOpen(true);
   };
 
   const openEditModule = (mod: Module) => {
     setFormError(null);
+    setEditingModuleId(mod.id);
     setModuleCode(mod.code ?? '');
     setModuleName(mod.name ?? '');
     setModuleActive(mod.active);
-    setModuleModal({ open: true, editing: mod });
+    setModuleModalOpen(true);
   };
 
   const handleSaveProgram = async (e: React.FormEvent) => {
@@ -189,11 +275,11 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
     setSaving(true);
     setFormError(null);
 
-    if (programModal.editing) {
+    if (editingProgramId) {
       const { error: err } = await client
         .from('programs')
         .update({ name: trimmed, active: programActive })
-        .eq('id', programModal.editing.id);
+        .eq('id', editingProgramId);
       if (err) {
         setFormError(formatDbError(err));
         setSaving(false);
@@ -211,8 +297,10 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
     }
 
     setSaving(false);
-    setProgramModal({ open: false, editing: null });
-    await loadAll();
+    setProgramModalOpen(false);
+    setEditingProgramId(null);
+    clearSessionDraft(PROGRAM_DRAFT_KEY);
+    await loadAll(false);
   };
 
   const handleSaveModule = async (e: React.FormEvent) => {
@@ -234,11 +322,11 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
     setSaving(true);
     setFormError(null);
 
-    if (moduleModal.editing) {
+    if (editingModuleId) {
       const { error: err } = await client
         .from('modules')
         .update({ code, name, active: moduleActive })
-        .eq('id', moduleModal.editing.id);
+        .eq('id', editingModuleId);
       if (err) {
         setFormError(formatDbError(err));
         setSaving(false);
@@ -256,8 +344,10 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
     }
 
     setSaving(false);
-    setModuleModal({ open: false, editing: null });
-    await loadAll();
+    setModuleModalOpen(false);
+    setEditingModuleId(null);
+    clearSessionDraft(MODULE_DRAFT_KEY);
+    await loadAll(false);
   };
 
   const handleConfirmDeactivate = async () => {
@@ -278,7 +368,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
       setActionError(formatDbError(err));
       return;
     }
-    await loadAll();
+    await loadAll(false);
   };
 
   const handleReactivate = async (table: 'programs' | 'modules', id: string) => {
@@ -293,7 +383,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
       setActionError(formatDbError(err));
       return;
     }
-    await loadAll();
+    await loadAll(false);
   };
 
   const handleConfirmDelete = async () => {
@@ -320,7 +410,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
       }
       return;
     }
-    await loadAll();
+    await loadAll(false);
   };
 
   return (
@@ -348,7 +438,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
           )}
           <button
             type="button"
-            onClick={() => void loadAll()}
+            onClick={() => void loadAll(false)}
             disabled={loading}
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
           >
@@ -362,7 +452,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
         <ErrorState
           title="Action could not be completed"
           message={actionError}
-          onRetry={() => void loadAll()}
+          onRetry={() => void loadAll(false)}
         />
       )}
 
@@ -375,7 +465,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
         <ErrorState
           title="Could not load programs and modules"
           message={error}
-          onRetry={() => void loadAll()}
+          onRetry={() => void loadAll(true)}
         />
       ) : (
         <div className="space-y-10">
@@ -808,9 +898,15 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
 
       {/* Program Add/Edit Modal */}
       <Modal
-        open={programModal.open}
-        onClose={() => !saving && setProgramModal({ open: false, editing: null })}
-        title={programModal.editing ? 'Edit Program' : 'Add Program'}
+        open={programModalOpen}
+        onClose={() => {
+          if (!saving) {
+            setProgramModalOpen(false);
+            setEditingProgramId(null);
+            clearSessionDraft(PROGRAM_DRAFT_KEY);
+          }
+        }}
+        title={editingProgramId ? 'Edit Program' : 'Add Program'}
       >
         <form onSubmit={handleSaveProgram} className="space-y-4">
           {formError && (
@@ -839,7 +935,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
             />
           </div>
 
-          {programModal.editing && (
+          {(editingProgram || editingProgramId) && (
             <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
@@ -854,7 +950,11 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
-              onClick={() => setProgramModal({ open: false, editing: null })}
+              onClick={() => {
+                setProgramModalOpen(false);
+                setEditingProgramId(null);
+                clearSessionDraft(PROGRAM_DRAFT_KEY);
+              }}
               disabled={saving}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >
@@ -873,9 +973,15 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
 
       {/* Module Add/Edit Modal */}
       <Modal
-        open={moduleModal.open}
-        onClose={() => !saving && setModuleModal({ open: false, editing: null })}
-        title={moduleModal.editing ? 'Edit Module' : 'Add Module'}
+        open={moduleModalOpen}
+        onClose={() => {
+          if (!saving) {
+            setModuleModalOpen(false);
+            setEditingModuleId(null);
+            clearSessionDraft(MODULE_DRAFT_KEY);
+          }
+        }}
+        title={editingModuleId ? 'Edit Module' : 'Add Module'}
       >
         <form onSubmit={handleSaveModule} className="space-y-4">
           {formError && (
@@ -921,7 +1027,7 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
             />
           </div>
 
-          {moduleModal.editing && (
+          {(editingModule || editingModuleId) && (
             <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
@@ -936,7 +1042,11 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
-              onClick={() => setModuleModal({ open: false, editing: null })}
+              onClick={() => {
+                setModuleModalOpen(false);
+                setEditingModuleId(null);
+                clearSessionDraft(MODULE_DRAFT_KEY);
+              }}
               disabled={saving}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >

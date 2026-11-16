@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type {
@@ -17,6 +17,11 @@ import {
   formatDbError,
   isCandidateBatchModuleLocked,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 
@@ -36,6 +41,26 @@ interface CandidateFormModalProps {
     candidate_code: string;
     full_name: string;
   }) => void;
+}
+
+interface CandidateFormDraft {
+  fullName: string;
+  email: string;
+  phone: string;
+  programId: string;
+  moduleId: string;
+  counsellorId: string;
+  batchId: string;
+  status: Candidate['status'];
+  profileId: string | null;
+}
+
+function getCandidateDraftKey(
+  mode: 'create' | 'edit',
+  candidateId?: string | null,
+  profileId?: string | null,
+) {
+  return `de_draft_candidate_form_${mode}_${candidateId ?? profileId ?? 'new'}`;
 }
 
 export function CandidateFormModal({
@@ -71,9 +96,29 @@ export function CandidateFormModal({
 
   const [confirmDropOpen, setConfirmDropOpen] = useState(false);
 
+  const draftKey = getCandidateDraftKey(
+    mode,
+    candidateId,
+    initialProfile?.profileId,
+  );
+  const initialProfileRef = useRef(initialProfile);
+  initialProfileRef.current = initialProfile;
+  const activeSessionKeyRef = useRef<string | null>(null);
+  const draftHydratedRef = useRef<boolean>(false);
+
   useEffect(() => {
     const client = supabase;
-    if (!open || !client) return;
+    if (!open || !client) {
+      activeSessionKeyRef.current = null;
+      draftHydratedRef.current = false;
+      return;
+    }
+
+    if (activeSessionKeyRef.current === draftKey) {
+      return;
+    }
+    activeSessionKeyRef.current = draftKey;
+    draftHydratedRef.current = false;
 
     let cancelled = false;
     const fetchFormDeps = async () => {
@@ -118,6 +163,9 @@ export function CandidateFormModal({
       setCounsellors(loadedCounsellors);
       setBatches(loadedBatches);
 
+      const savedDraft = readSessionDraft<CandidateFormDraft>(draftKey);
+      const profSnapshot = initialProfileRef.current;
+
       if (mode === 'edit' && candidateId) {
         const { data: candData, error: candErr } = await client
           .from('candidates')
@@ -136,30 +184,55 @@ export function CandidateFormModal({
 
         const cand = candData as Candidate;
         setExistingCandidate(cand);
-        setFullName(cand.full_name ?? '');
-        setEmail(cand.email ?? '');
-        setPhone(cand.phone ?? '');
-        setProgramId(cand.program_id ?? '');
-        setModuleId(cand.module_id ?? '');
-        setCounsellorId(cand.counsellor_id ?? '');
-        setBatchId(cand.batch_id ?? '');
-        setStatus(cand.status);
+        if (savedDraft) {
+          setFullName(savedDraft.fullName);
+          setEmail(savedDraft.email);
+          setPhone(savedDraft.phone);
+          setProgramId(savedDraft.programId);
+          setModuleId(savedDraft.moduleId);
+          setCounsellorId(savedDraft.counsellorId);
+          setBatchId(savedDraft.batchId);
+          setStatus(savedDraft.status);
+          setProfileId(savedDraft.profileId);
+        } else {
+          setFullName(cand.full_name ?? '');
+          setEmail(cand.email ?? '');
+          setPhone(cand.phone ?? '');
+          setProgramId(cand.program_id ?? '');
+          setModuleId(cand.module_id ?? '');
+          setCounsellorId(cand.counsellor_id ?? '');
+          setBatchId(cand.batch_id ?? '');
+          setStatus(cand.status);
+        }
       } else {
         setExistingCandidate(null);
-        setFullName(initialProfile?.fullName ?? '');
-        setEmail(initialProfile?.email ?? '');
-        setPhone('');
-        setProfileId(initialProfile?.profileId ?? null);
-        const firstProg = loadedPrograms.find((p) => p.active);
-        const firstMod = loadedModules.find((m) => m.active);
-        const firstCoun = loadedCounsellors.find((c) => c.active);
-        setProgramId(firstProg?.id ?? '');
-        setModuleId(firstMod?.id ?? '');
-        setCounsellorId(firstCoun?.id ?? '');
-        setBatchId('');
-        setStatus('enrolled');
+        if (savedDraft) {
+          setFullName(savedDraft.fullName);
+          setEmail(savedDraft.email);
+          setPhone(savedDraft.phone);
+          setProgramId(savedDraft.programId);
+          setModuleId(savedDraft.moduleId);
+          setCounsellorId(savedDraft.counsellorId);
+          setBatchId(savedDraft.batchId);
+          setStatus(savedDraft.status);
+          setProfileId(savedDraft.profileId);
+        } else {
+          setFullName(profSnapshot?.fullName ?? '');
+          setEmail(profSnapshot?.email ?? '');
+          setPhone('');
+          setProfileId(profSnapshot?.profileId ?? null);
+          const firstProg = loadedPrograms.find((p) => p.active);
+          const firstMod = loadedModules.find((m) => m.active);
+          const firstCoun = loadedCounsellors.find((c) => c.active);
+          setProgramId(firstProg?.id ?? '');
+          setModuleId(firstMod?.id ?? '');
+          setCounsellorId(firstCoun?.id ?? '');
+          setBatchId('');
+          setStatus('enrolled');
+        }
       }
 
+      draftHydratedRef.current = true;
       setLoadingOptions(false);
     };
 
@@ -167,7 +240,34 @@ export function CandidateFormModal({
     return () => {
       cancelled = true;
     };
-  }, [open, mode, candidateId, initialProfile]);
+  }, [open, mode, candidateId, draftKey]);
+
+  useEffect(() => {
+    if (!open || !draftHydratedRef.current) return;
+    writeSessionDraft<CandidateFormDraft>(draftKey, {
+      fullName,
+      email,
+      phone,
+      programId,
+      moduleId,
+      counsellorId,
+      batchId,
+      status,
+      profileId,
+    });
+  }, [
+    open,
+    draftKey,
+    fullName,
+    email,
+    phone,
+    programId,
+    moduleId,
+    counsellorId,
+    batchId,
+    status,
+    profileId,
+  ]);
 
   const batchAndModuleLocked =
     mode === 'edit' && isCandidateBatchModuleLocked(existingCandidate);
@@ -266,6 +366,7 @@ export function CandidateFormModal({
         return;
       }
 
+      clearSessionDraft(draftKey);
       onSaved({
         mode: 'create',
         id: data.id,
@@ -316,6 +417,7 @@ export function CandidateFormModal({
       return;
     }
 
+    clearSessionDraft(draftKey);
     onSaved({
       mode: 'edit',
       id: data.id,
@@ -338,11 +440,17 @@ export function CandidateFormModal({
     void executeSave();
   };
 
+  const handleCancelClose = () => {
+    if (saving) return;
+    clearSessionDraft(draftKey);
+    onClose();
+  };
+
   return (
     <>
       <Modal
         open={open}
-        onClose={() => !saving && onClose()}
+        onClose={handleCancelClose}
         title={
           mode === 'create'
             ? 'Enroll Candidate'
@@ -584,7 +692,7 @@ export function CandidateFormModal({
             <div className="pt-2 flex items-center justify-end gap-3">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleCancelClose}
                 disabled={saving}
                 className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
               >

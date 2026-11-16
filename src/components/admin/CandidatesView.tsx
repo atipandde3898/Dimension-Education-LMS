@@ -15,6 +15,11 @@ import {
   formatPhotoStatusLabel,
 } from '../../utils/domain';
 import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
+import {
   EmptyState,
   ErrorState,
   GeneratedCodeBanner,
@@ -52,11 +57,28 @@ interface CandidatesViewProps {
   onDismissDeletedMessage?: () => void;
 }
 
+const CANDIDATES_MODAL_STATE_KEY = 'de_draft_candidates_modal_state';
+
+interface CandidateModalState {
+  open: boolean;
+  mode: 'create' | 'edit';
+  candidateId?: string | null;
+  initialProfile?: {
+    profileId: string;
+    fullName: string;
+    email: string;
+  } | null;
+}
+
 export function CandidatesView({
   onSelectCandidate,
   deletedMessage,
   onDismissDeletedMessage,
 }: CandidatesViewProps) {
+  const initialModalState = useMemo(
+    () => readSessionDraft<CandidateModalState>(CANDIDATES_MODAL_STATE_KEY),
+    [],
+  );
   const [candidates, setCandidates] = useState<CandidateOverview[]>([]);
   const [onboardingMap, setOnboardingMap] = useState<
     Record<string, OnboardingStatus>
@@ -73,16 +95,15 @@ export function CandidatesView({
   });
 
   // Modal state
-  const [modalState, setModalState] = useState<{
-    open: boolean;
-    mode: 'create' | 'edit';
-    candidateId?: string | null;
-    initialProfile?: {
-      profileId: string;
-      fullName: string;
-      email: string;
-    } | null;
-  }>({ open: false, mode: 'create', candidateId: null, initialProfile: null });
+  const [modalState, setModalState] = useState<CandidateModalState>(
+    () =>
+      initialModalState ?? {
+        open: false,
+        mode: 'create',
+        candidateId: null,
+        initialProfile: null,
+      },
+  );
 
   // Newly created candidate banner
   const [createdBanner, setCreatedBanner] = useState<{
@@ -91,9 +112,20 @@ export function CandidatesView({
     full_name: string;
   } | null>(null);
 
-  const loadCandidates = useCallback(async () => {
+  useEffect(() => {
+    if (modalState.open) {
+      writeSessionDraft<CandidateModalState>(
+        CANDIDATES_MODAL_STATE_KEY,
+        modalState,
+      );
+    } else {
+      clearSessionDraft(CANDIDATES_MODAL_STATE_KEY);
+    }
+  }, [modalState]);
+
+  const loadCandidates = useCallback(async (showSkeleton = true) => {
     if (!supabase) return;
-    setLoading(true);
+    if (showSkeleton) setLoading(true);
     setError(null);
 
     const [candRes, profileRes, candProfileRes, onbRes] = await Promise.all([
@@ -146,7 +178,7 @@ export function CandidatesView({
   }, []);
 
   useEffect(() => {
-    loadCandidates();
+    void loadCandidates(true);
   }, [loadCandidates]);
 
   const visibleCandidates = useMemo(() => {
@@ -363,7 +395,7 @@ export function CandidatesView({
         <ErrorState
           title="Could not load candidate overview"
           message={error}
-          onRetry={loadCandidates}
+          onRetry={() => void loadCandidates(true)}
         />
       ) : visibleCandidates.length === 0 ? (
         <EmptyState
@@ -629,7 +661,7 @@ export function CandidatesView({
               full_name: result.full_name,
             });
           }
-          void loadCandidates();
+          void loadCandidates(false);
         }}
       />
     </div>

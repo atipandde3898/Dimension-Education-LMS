@@ -1,5 +1,12 @@
-import React, { useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileText, Upload, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  FileText,
+  RefreshCw,
+  Upload,
+  X,
+} from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type { TicketCategory } from '../../types/database';
 import {
@@ -7,8 +14,15 @@ import {
   TICKET_CATEGORIES,
   buildTicketCreatePayload,
   formatDbError,
+  formatUploadError,
   validateAndBuildTicketAttachmentUpload,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
+import { prepareUploadFile } from '../../utils/imageUpload';
 import { Modal } from '../ui/Modal';
 
 interface CandidateRaiseTicketModalProps {
@@ -18,16 +32,47 @@ interface CandidateRaiseTicketModalProps {
   onTicketCreated: (ticketCode: string, ticketId: string) => void;
 }
 
+interface RaiseTicketDraft {
+  draftTicketId: string;
+  category: TicketCategory;
+  subject: string;
+  description: string;
+  uploadedAttachmentPath: string | null;
+  attachmentFileName: string | null;
+}
+
 export function CandidateRaiseTicketModal({
   isOpen,
   onClose,
   candidateId,
   onTicketCreated,
 }: CandidateRaiseTicketModalProps) {
-  const [category, setCategory] = useState<TicketCategory>('fees_payments');
-  const [subject, setSubject] = useState('');
-  const [description, setDescription] = useState('');
+  const draftKey = `de_draft_raise_ticket_${candidateId}`;
+  const initialDraft = useRef<RaiseTicketDraft | null>(
+    readSessionDraft<RaiseTicketDraft>(draftKey),
+  );
+
+  const [draftTicketId, setDraftTicketId] = useState<string>(
+    () => initialDraft.current?.draftTicketId || crypto.randomUUID(),
+  );
+  const [category, setCategory] = useState<TicketCategory>(
+    () => initialDraft.current?.category ?? 'fees_payments',
+  );
+  const [subject, setSubject] = useState(
+    () => initialDraft.current?.subject ?? '',
+  );
+  const [description, setDescription] = useState(
+    () => initialDraft.current?.description ?? '',
+  );
   const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
+  const [attachmentFileName, setAttachmentFileName] = useState<string | null>(
+    () => initialDraft.current?.attachmentFileName ?? null,
+  );
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [uploadedAttachmentPath, setUploadedAttachmentPath] = useState<
+    string | null
+  >(() => initialDraft.current?.uploadedAttachmentPath ?? null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,11 +83,40 @@ export function CandidateRaiseTicketModal({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    if (!isOpen || createdTicketInfo) return;
+    writeSessionDraft<RaiseTicketDraft>(draftKey, {
+      draftTicketId,
+      category,
+      subject,
+      description,
+      uploadedAttachmentPath,
+      attachmentFileName: attachmentFile?.name ?? attachmentFileName,
+    });
+  }, [
+    draftKey,
+    isOpen,
+    createdTicketInfo,
+    draftTicketId,
+    category,
+    subject,
+    description,
+    uploadedAttachmentPath,
+    attachmentFile,
+    attachmentFileName,
+  ]);
+
   const handleReset = () => {
+    clearSessionDraft(draftKey);
+    setDraftTicketId(crypto.randomUUID());
     setCategory('fees_payments');
     setSubject('');
     setDescription('');
     setAttachmentFile(null);
+    setAttachmentFileName(null);
+    setUploadingAttachment(false);
+    setUploadedAttachmentPath(null);
+    setAttachmentError(null);
     setError(null);
     setCreatedTicketInfo(null);
     if (fileInputRef.current) {
@@ -51,42 +125,83 @@ export function CandidateRaiseTicketModal({
   };
 
   const handleClose = () => {
-    if (submitting) return;
+    if (submitting || uploadingAttachment) return;
     handleReset();
     onClose();
+  };
+
+  const performAttachmentUpload = async (rawFile: File) => {
+    const client = supabase;
+    if (!client) return;
+
+    setAttachmentFile(rawFile);
+    setAttachmentFileName(rawFile.name);
+    setUploadingAttachment(true);
+    setUploadedAttachmentPath(null);
+    setAttachmentError(null);
+    if (error) setError(null);
+
+    try {
+      const preparedFile = await prepareUploadFile(rawFile);
+      const fileCheck = validateAndBuildTicketAttachmentUpload(
+        candidateId,
+        draftTicketId,
+        preparedFile,
+      );
+      if (!fileCheck.ok) {
+        setAttachmentError(fileCheck.error);
+        return;
+      }
+
+      const { error: uploadErr } = await client.storage
+        .from(CANDIDATE_DOCS_BUCKET)
+        .upload(fileCheck.storagePath, preparedFile, {
+          upsert: true,
+          contentType: preparedFile.type || undefined,
+        });
+
+      if (uploadErr) {
+        setAttachmentError(formatUploadError(uploadErr));
+        return;
+      }
+
+      setAttachmentFile(preparedFile);
+      setAttachmentFileName(preparedFile.name);
+      setUploadedAttachmentPath(fileCheck.storagePath);
+    } catch (err) {
+      setAttachmentError(
+        formatUploadError(
+          err,
+          typeof navigator !== 'undefined' && navigator.onLine === false,
+        ),
+      );
+    } finally {
+      setUploadingAttachment(false);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const client = supabase;
-    if (!client) return;
+    if (!client || uploadingAttachment) return;
 
     setError(null);
-    const newTicketId = crypto.randomUUID();
 
-    // 1. Validate file if selected
-    let uploadedPath: string | null = null;
-    if (attachmentFile) {
-      const fileCheck = validateAndBuildTicketAttachmentUpload(
-        candidateId,
-        newTicketId,
-        attachmentFile,
+    if (attachmentFile && !uploadedAttachmentPath) {
+      setError(
+        attachmentError ||
+          'Please wait for your attachment to finish uploading or remove the failed file.',
       );
-      if (!fileCheck.ok) {
-        setError(fileCheck.error);
-        return;
-      }
-      uploadedPath = fileCheck.storagePath;
+      return;
     }
 
-    // 2. Validate payload before network requests
     const payloadResult = buildTicketCreatePayload({
-      id: newTicketId,
+      id: draftTicketId,
       candidate_id: candidateId,
       category,
       subject,
       description,
-      attachment_path: uploadedPath,
+      attachment_path: uploadedAttachmentPath,
     });
 
     if (!payloadResult.ok) {
@@ -97,27 +212,7 @@ export function CandidateRaiseTicketModal({
     setSubmitting(true);
 
     try {
-      // 3. Upload attachment first if provided
-      if (attachmentFile && uploadedPath) {
-        const { error: uploadErr } = await client.storage
-          .from(CANDIDATE_DOCS_BUCKET)
-          .upload(uploadedPath, attachmentFile, {
-            upsert: true,
-            contentType: attachmentFile.type || undefined,
-          });
-
-        if (uploadErr) {
-          setError(
-            formatDbError(
-              uploadErr ?? 'Failed to upload attachment to storage.',
-            ),
-          );
-          setSubmitting(false);
-          return;
-        }
-      }
-
-      // 4. Insert ticket (never send status or ticket_code)
+      // Insert ticket (never send status or ticket_code)
       const { data: inserted, error: insertErr } = await client
         .from('tickets')
         .insert(payloadResult.payload)
@@ -126,17 +221,22 @@ export function CandidateRaiseTicketModal({
 
       if (insertErr || !inserted) {
         setError(formatDbError(insertErr ?? 'Failed to create support ticket.'));
-        setSubmitting(false);
         return;
       }
 
+      clearSessionDraft(draftKey);
       setCreatedTicketInfo({
         id: inserted.id,
         code: inserted.ticket_code,
       });
-      setSubmitting(false);
     } catch (err) {
-      setError(formatDbError(err));
+      setError(
+        formatUploadError(
+          err,
+          typeof navigator !== 'undefined' && navigator.onLine === false,
+        ),
+      );
+    } finally {
       setSubmitting(false);
     }
   };
@@ -277,42 +377,59 @@ export function CandidateRaiseTicketModal({
 
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-1">
-              Attachment <span className="text-slate-400 font-normal">(optional · PDF, JPG, PNG up to 5 MB)</span>
+              Attachment{' '}
+              <span className="text-slate-400 font-normal">
+                (optional · PDF or photo up to 5 MB)
+              </span>
             </label>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
-                disabled={submitting}
+                accept="image/*,.pdf,application/pdf,.heic,.heif,.webp"
+                disabled={submitting || uploadingAttachment}
                 onChange={(e) => {
                   const file = e.target.files?.[0] ?? null;
-                  setAttachmentFile(file);
-                  if (error) setError(null);
+                  e.target.value = '';
+                  if (!file) return;
+                  void performAttachmentUpload(file);
                 }}
-                className="hidden"
+                className="sr-only"
                 id="ticket-attachment-input"
               />
               <button
                 type="button"
-                disabled={submitting}
+                disabled={submitting || uploadingAttachment}
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-50"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>{attachmentFile ? 'Change file' : 'Choose file'}</span>
+                <span>
+                  {uploadingAttachment
+                    ? 'Uploading…'
+                    : uploadedAttachmentPath
+                      ? 'Change file'
+                      : 'Choose file'}
+                </span>
               </button>
 
-              {attachmentFile && (
+              {(attachmentFile || uploadedAttachmentPath) && !uploadingAttachment && (
                 <div className="flex items-center gap-2 text-xs text-slate-700 bg-slate-100 px-2.5 py-1.5 rounded-lg min-w-0">
-                  <FileText className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  {uploadedAttachmentPath ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  )}
                   <span className="truncate max-w-[200px]">
-                    {attachmentFile.name}
+                    {attachmentFile?.name ?? attachmentFileName ?? 'Attachment uploaded'}
                   </span>
                   <button
                     type="button"
                     onClick={() => {
                       setAttachmentFile(null);
+                      setAttachmentFileName(null);
+                      setUploadedAttachmentPath(null);
+                      setAttachmentError(null);
                       if (fileInputRef.current) fileInputRef.current.value = '';
                     }}
                     className="text-slate-400 hover:text-slate-600"
@@ -323,23 +440,62 @@ export function CandidateRaiseTicketModal({
                 </div>
               )}
             </div>
+
+            {uploadingAttachment && (
+              <div
+                role="status"
+                className="mt-2.5 p-2.5 bg-blue-50/70 border border-blue-200 rounded-lg space-y-1.5"
+              >
+                <div className="flex items-center gap-2 text-xs font-medium text-blue-800">
+                  <span className="w-3.5 h-3.5 border-2 border-blue-700/30 border-t-blue-700 rounded-full animate-spin shrink-0" />
+                  <span>Uploading attachment…</span>
+                </div>
+                <div className="h-1.5 w-full bg-blue-100 rounded-full overflow-hidden">
+                  <div className="h-full w-2/3 bg-blue-600 rounded-full animate-pulse" />
+                </div>
+              </div>
+            )}
+
+            {attachmentError && (
+              <div
+                role="alert"
+                className="mt-2.5 p-3 bg-red-50/90 border border-red-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-red-800"
+              >
+                <span>{attachmentError}</span>
+                {attachmentFile && (
+                  <button
+                    type="button"
+                    disabled={uploadingAttachment}
+                    onClick={() => void performAttachmentUpload(attachmentFile)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-red-900 bg-white border border-red-300 rounded-md hover:bg-red-50 shrink-0 self-start sm:self-center"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Retry upload
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
             <button
               type="button"
-              disabled={submitting}
+              disabled={submitting || uploadingAttachment}
               onClick={handleClose}
-              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors"
+              className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || uploadingAttachment}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 transition-colors"
             >
-              {submitting ? 'Submitting ticket...' : 'Submit ticket'}
+              {submitting
+                ? 'Submitting ticket...'
+                : uploadingAttachment
+                  ? 'Uploading attachment...'
+                  : 'Submit ticket'}
             </button>
           </div>
         </form>

@@ -3,6 +3,11 @@ import { Plus, RefreshCw, Search } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type { PlacementMember, SortDirection } from '../../types/database';
 import { filterAndSortRows, formatDbError } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 import {
@@ -14,6 +19,16 @@ import {
 
 type StatusFilter = 'all' | 'active' | 'inactive';
 type SortField = 'full_name' | 'email' | 'active';
+
+const PLACEMENT_MEMBER_DRAFT_KEY = 'de_draft_placement_team_modal';
+
+interface PlacementMemberDraft {
+  mode: 'add' | 'edit';
+  editingId: string | null;
+  fullName: string;
+  email: string;
+  active: boolean;
+}
 
 export function PlacementTeamView() {
   const [members, setMembers] = useState<PlacementMember[]>([]);
@@ -29,13 +44,16 @@ export function PlacementTeamView() {
   });
 
   // Add / Edit modal state
-  const [modalState, setModalState] = useState<{
-    open: boolean;
-    editing: PlacementMember | null;
-  }>({ open: false, editing: null });
-  const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
-  const [active, setActive] = useState(true);
+  const initialDraft = readSessionDraft<PlacementMemberDraft>(
+    PLACEMENT_MEMBER_DRAFT_KEY,
+  );
+  const [modalOpen, setModalOpen] = useState(() => Boolean(initialDraft));
+  const [editingMemberId, setEditingMemberId] = useState<string | null>(() =>
+    initialDraft?.mode === 'edit' ? initialDraft.editingId : null,
+  );
+  const [fullName, setFullName] = useState(() => initialDraft?.fullName ?? '');
+  const [email, setEmail] = useState(() => initialDraft?.email ?? '');
+  const [active, setActive] = useState(() => initialDraft?.active ?? true);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -49,11 +67,25 @@ export function PlacementTeamView() {
     useState<PlacementMember | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const loadMembers = useCallback(async () => {
+  useEffect(() => {
+    if (modalOpen) {
+      writeSessionDraft<PlacementMemberDraft>(PLACEMENT_MEMBER_DRAFT_KEY, {
+        mode: editingMemberId ? 'edit' : 'add',
+        editingId: editingMemberId,
+        fullName,
+        email,
+        active,
+      });
+    } else {
+      clearSessionDraft(PLACEMENT_MEMBER_DRAFT_KEY);
+    }
+  }, [modalOpen, editingMemberId, fullName, email, active]);
+
+  const loadMembers = useCallback(async (showSkeleton = true) => {
     const client = supabase;
     if (!client) return;
 
-    setLoading(true);
+    if (showSkeleton) setLoading(true);
     setError(null);
 
     const { data, error: queryErr } = await client
@@ -71,7 +103,7 @@ export function PlacementTeamView() {
   }, []);
 
   useEffect(() => {
-    void loadMembers();
+    void loadMembers(true);
   }, [loadMembers]);
 
   const visibleMembers = useMemo(() => {
@@ -105,18 +137,20 @@ export function PlacementTeamView() {
 
   const openAddModal = () => {
     setFormError(null);
+    setEditingMemberId(null);
     setFullName('');
     setEmail('');
     setActive(true);
-    setModalState({ open: true, editing: null });
+    setModalOpen(true);
   };
 
   const openEditModal = (member: PlacementMember) => {
     setFormError(null);
+    setEditingMemberId(member.id);
     setFullName(member.full_name ?? '');
     setEmail(member.email ?? '');
     setActive(member.active);
-    setModalState({ open: true, editing: member });
+    setModalOpen(true);
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -139,7 +173,7 @@ export function PlacementTeamView() {
     setSaving(true);
     setFormError(null);
 
-    if (modalState.editing) {
+    if (editingMemberId) {
       const { error: updateErr } = await client
         .from('placement_members')
         .update({
@@ -147,7 +181,7 @@ export function PlacementTeamView() {
           email: trimmedEmail,
           active,
         })
-        .eq('id', modalState.editing.id);
+        .eq('id', editingMemberId);
 
       if (updateErr) {
         setFormError(formatDbError(updateErr));
@@ -171,8 +205,10 @@ export function PlacementTeamView() {
     }
 
     setSaving(false);
-    setModalState({ open: false, editing: null });
-    await loadMembers();
+    setModalOpen(false);
+    setEditingMemberId(null);
+    clearSessionDraft(PLACEMENT_MEMBER_DRAFT_KEY);
+    await loadMembers(false);
   };
 
   const handleConfirmDeactivate = async () => {
@@ -194,7 +230,7 @@ export function PlacementTeamView() {
       setActionError(formatDbError(err));
       return;
     }
-    await loadMembers();
+    await loadMembers(false);
   };
 
   const handleActivate = async (member: PlacementMember) => {
@@ -211,7 +247,7 @@ export function PlacementTeamView() {
       setActionError(formatDbError(err));
       return;
     }
-    await loadMembers();
+    await loadMembers(false);
   };
 
   const handleConfirmDelete = async () => {
@@ -239,7 +275,7 @@ export function PlacementTeamView() {
       }
       return;
     }
-    await loadMembers();
+    await loadMembers(false);
   };
 
   return (
@@ -257,7 +293,7 @@ export function PlacementTeamView() {
         <div className="flex items-center gap-2.5 self-start sm:self-auto">
           <button
             type="button"
-            onClick={() => void loadMembers()}
+            onClick={() => void loadMembers(false)}
             disabled={loading}
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
           >
@@ -316,7 +352,7 @@ export function PlacementTeamView() {
         <ErrorState
           title="Could not update placement member"
           message={actionError}
-          onRetry={() => void loadMembers()}
+          onRetry={() => void loadMembers(false)}
         />
       )}
 
@@ -326,7 +362,7 @@ export function PlacementTeamView() {
         <ErrorState
           title="Could not load placement team members"
           message={error}
-          onRetry={() => void loadMembers()}
+          onRetry={() => void loadMembers(true)}
         />
       ) : visibleMembers.length === 0 ? (
         <EmptyState
@@ -447,10 +483,16 @@ export function PlacementTeamView() {
 
       {/* Add / Edit Placement Member Modal */}
       <Modal
-        open={modalState.open}
-        onClose={() => !saving && setModalState({ open: false, editing: null })}
+        open={modalOpen}
+        onClose={() => {
+          if (!saving) {
+            setModalOpen(false);
+            setEditingMemberId(null);
+            clearSessionDraft(PLACEMENT_MEMBER_DRAFT_KEY);
+          }
+        }}
         title={
-          modalState.editing
+          editingMemberId
             ? 'Edit Placement Team Member'
             : 'Add Placement Team Member'
         }
@@ -501,7 +543,7 @@ export function PlacementTeamView() {
             />
           </div>
 
-          {modalState.editing && (
+          {editingMemberId && (
             <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer pt-1">
               <input
                 type="checkbox"
@@ -516,7 +558,11 @@ export function PlacementTeamView() {
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
-              onClick={() => setModalState({ open: false, editing: null })}
+              onClick={() => {
+                setModalOpen(false);
+                setEditingMemberId(null);
+                clearSessionDraft(PLACEMENT_MEMBER_DRAFT_KEY);
+              }}
               disabled={saving}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >

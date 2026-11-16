@@ -3636,6 +3636,48 @@ export function buildSendOpportunityFeedback(
   };
 }
 
+export const EMAIL_QUEUED_CONFIRMATION = 'Saved. An email will be sent shortly.';
+
+export function buildSendOpportunityRpcParams(input: {
+  opportunityId: string;
+  candidateIds: string[];
+  hours: OpportunityVisibilityHours | number;
+  emailCandidates: boolean;
+}): {
+  p_opportunity: string;
+  p_candidates: string[];
+  p_hours: number;
+  p_email: boolean;
+} {
+  return {
+    p_opportunity: input.opportunityId,
+    p_candidates: input.candidateIds,
+    p_hours: Number(input.hours),
+    p_email: Boolean(input.emailCandidates),
+  };
+}
+
+export function buildSetPipelineStageRpcParams(input: {
+  recipientId: string;
+  stage: OpportunityPipelineStage | string;
+  note?: string | null;
+  emailCandidate: boolean;
+}): {
+  p_recipient: string;
+  p_stage: string;
+  p_note: string | null;
+  p_email: boolean;
+} {
+  const cleanNote = (input.note ?? '').trim() || null;
+  const allowEmail = shouldAllowPipelineStageEmail(input.stage);
+  return {
+    p_recipient: input.recipientId,
+    p_stage: input.stage,
+    p_note: cleanNote,
+    p_email: allowEmail ? Boolean(input.emailCandidate) : false,
+  };
+}
+
 export type PlacementCandidateSortField =
   | 'candidate_code'
   | 'full_name'
@@ -4091,4 +4133,220 @@ export function getMostRecentUpdatedApplication(
   };
 }
 
+export type AuthStateChangeAction =
+  | 'sign_out'
+  | 'recovery'
+  | 'ignore_same_user'
+  | 'load_profile';
 
+/**
+ * Determines how `App.tsx` should react to `supabase.auth.onAuthStateChange` events.
+ * Prevents full-screen loading / workspace remounts when tabs lose and regain focus or
+ * mobile browsers resume from camera/file pickers and emit duplicate `SIGNED_IN` / `TOKEN_REFRESHED` events.
+ */
+export function resolveAuthStateChangeAction(
+  event: string,
+  currentUserId: string | null | undefined,
+  nextUserId: string | null | undefined,
+  _hasLoadedProfile = true,
+): AuthStateChangeAction {
+  if (event === 'PASSWORD_RECOVERY') {
+    return 'recovery';
+  }
+  if (event === 'SIGNED_OUT' || !nextUserId) {
+    return 'sign_out';
+  }
+  if (
+    currentUserId &&
+    nextUserId === currentUserId &&
+    (event === 'SIGNED_IN' ||
+      event === 'TOKEN_REFRESHED' ||
+      event === 'USER_UPDATED' ||
+      event === 'INITIAL_SESSION')
+  ) {
+    return 'ignore_same_user';
+  }
+  return 'load_profile';
+}
+
+const IMAGE_EXTENSION_REGEX = /\.(jpe?g|png|heic|heif|webp)$/i;
+
+/**
+ * Detects whether a picked file is an image using its MIME type OR filename extension
+ * (mobile file pickers sometimes supply an empty `file.type`).
+ */
+export function isImageFile(
+  file: { name?: string | null; type?: string | null } | null | undefined,
+): boolean {
+  if (!file) return false;
+  const mime = (file.type ?? '').trim().toLowerCase();
+  if (mime.startsWith('image/')) {
+    return true;
+  }
+  const name = (file.name ?? '').trim();
+  return IMAGE_EXTENSION_REGEX.test(name);
+}
+
+/**
+ * Converts storage/network/image-processing errors into plain-language messages.
+ */
+export function formatUploadError(
+  error: unknown,
+  isOffline = false,
+): string {
+  if (isOffline) {
+    return 'No internet connection. Please check your network and try again.';
+  }
+
+  const rawMessage =
+    typeof error === 'string'
+      ? error
+      : error && typeof error === 'object' && 'message' in error
+        ? String((error as { message?: unknown }).message ?? '')
+        : '';
+  const lower = rawMessage.toLowerCase();
+  const status =
+    error && typeof error === 'object' && 'status' in error
+      ? Number((error as { status?: unknown }).status)
+      : NaN;
+
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('network request failed') ||
+    lower.includes('load failed') ||
+    lower.includes('offline') ||
+    lower.includes('internet disconnected')
+  ) {
+    return 'No internet connection. Please check your network and try again.';
+  }
+
+  if (
+    status === 413 ||
+    lower.includes('payload too large') ||
+    lower.includes('exceeded the maximum allowed size') ||
+    lower.includes('larger than 5 mb') ||
+    lower.includes('file is too large')
+  ) {
+    return 'This file is too large to upload. Maximum allowed size is 5 MB.';
+  }
+
+  if (
+    status === 401 ||
+    lower.includes('jwt expired') ||
+    lower.includes('session') ||
+    lower.includes('refresh token') ||
+    lower.includes('not authenticated')
+  ) {
+    return 'Your session has expired. Please sign in again.';
+  }
+
+  if (
+    lower.includes('could not process this image') ||
+    lower.includes('not a valid image') ||
+    lower.includes('unsupported file format') ||
+    lower.includes('must be a jpg or png') ||
+    (lower.includes('mime type') && lower.includes('not supported'))
+  ) {
+    return rawMessage.trim() || 'This file format is not supported. Please choose a JPG, PNG, or PDF file.';
+  }
+
+  return formatDbError(error);
+}
+
+const CANDIDATE_SECTION_VALUES = [
+  'home',
+  'onboarding',
+  'opportunities',
+  'fees',
+  'timetable',
+  'tickets',
+  'profile',
+] as const;
+
+export type ValidCandidateSection = (typeof CANDIDATE_SECTION_VALUES)[number];
+
+export function sanitizeStoredCandidateSection(
+  raw: string | null | undefined,
+): ValidCandidateSection | null {
+  if (!raw) return null;
+  const trimmed = raw.trim() as ValidCandidateSection;
+  return (CANDIDATE_SECTION_VALUES as readonly string[]).includes(trimmed)
+    ? trimmed
+    : null;
+}
+
+export function sanitizeStoredOpportunitiesTab(
+  raw: string | null | undefined,
+): 'open' | 'my_applications' | null {
+  if (raw === 'open' || raw === 'my_applications') {
+    return raw;
+  }
+  return null;
+}
+
+const ADMIN_SECTION_VALUES = [
+  'dashboard',
+  'catalog',
+  'education_lists',
+  'placement',
+  'placement_opportunities',
+  'staff',
+  'batches',
+  'candidates',
+  'payments',
+  'document_review',
+  'reports',
+  'tickets',
+] as const;
+
+export type ValidAdminSection = (typeof ADMIN_SECTION_VALUES)[number];
+
+export function sanitizeStoredAdminSection(
+  raw: string | null | undefined,
+): ValidAdminSection | null {
+  if (!raw) return null;
+  const trimmed = raw.trim() as ValidAdminSection;
+  return (ADMIN_SECTION_VALUES as readonly string[]).includes(trimmed)
+    ? trimmed
+    : null;
+}
+
+const PLACEMENT_SECTION_VALUES = ['home', 'candidates', 'opportunities'] as const;
+export type ValidPlacementSection = (typeof PLACEMENT_SECTION_VALUES)[number];
+
+export function sanitizeStoredPlacementSection(
+  raw: string | null | undefined,
+): ValidPlacementSection | null {
+  if (!raw) return null;
+  const trimmed = raw.trim() as ValidPlacementSection;
+  return (PLACEMENT_SECTION_VALUES as readonly string[]).includes(trimmed)
+    ? trimmed
+    : null;
+}
+
+const COUNSELLOR_SECTION_VALUES = ['home', 'candidates'] as const;
+export type ValidCounsellorSection = (typeof COUNSELLOR_SECTION_VALUES)[number];
+
+export function sanitizeStoredCounsellorSection(
+  raw: string | null | undefined,
+): ValidCounsellorSection | null {
+  if (!raw) return null;
+  const trimmed = raw.trim() as ValidCounsellorSection;
+  return (COUNSELLOR_SECTION_VALUES as readonly string[]).includes(trimmed)
+    ? trimmed
+    : null;
+}
+
+const SME_BATCH_TAB_VALUES = ['candidates', 'timetable', 'sessions'] as const;
+export type ValidSmeBatchTab = (typeof SME_BATCH_TAB_VALUES)[number];
+
+export function sanitizeStoredSmeBatchTab(
+  raw: string | null | undefined,
+): ValidSmeBatchTab | null {
+  if (!raw) return null;
+  const trimmed = raw.trim() as ValidSmeBatchTab;
+  return (SME_BATCH_TAB_VALUES as readonly string[]).includes(trimmed)
+    ? trimmed
+    : null;
+}

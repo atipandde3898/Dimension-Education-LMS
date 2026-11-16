@@ -7,6 +7,11 @@ import {
   formatDbError,
   parseFunctionsError,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 import {
@@ -18,6 +23,16 @@ import {
 
 type RoleFilter = 'all' | Profile['role'];
 type SortField = 'full_name' | 'email' | 'phone' | 'role' | 'active';
+
+const STAFF_EDIT_DRAFT_KEY = 'de_draft_staff_edit';
+
+interface StaffEditDraft {
+  editingId: string;
+  fullName: string;
+  phone: string;
+  role: Profile['role'];
+  active: boolean;
+}
 
 const ROLE_DISPLAY: Record<Profile['role'], string> = {
   admin: 'Admin',
@@ -48,11 +63,18 @@ export function StaffView({
   });
 
   // Edit profile state
-  const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
-  const [fullName, setFullName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [role, setRole] = useState<Profile['role']>('counsellor');
-  const [active, setActive] = useState(true);
+  const initialEditDraft = readSessionDraft<StaffEditDraft>(STAFF_EDIT_DRAFT_KEY);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(
+    () => initialEditDraft?.editingId ?? null,
+  );
+  const [fullName, setFullName] = useState(
+    () => initialEditDraft?.fullName ?? '',
+  );
+  const [phone, setPhone] = useState(() => initialEditDraft?.phone ?? '');
+  const [role, setRole] = useState<Profile['role']>(
+    () => initialEditDraft?.role ?? 'counsellor',
+  );
+  const [active, setActive] = useState(() => initialEditDraft?.active ?? true);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -70,9 +92,31 @@ export function StaffView({
     message: string;
   } | null>(null);
 
-  const loadProfiles = useCallback(async () => {
+  const editingProfile = useMemo(
+    () =>
+      editingProfileId
+        ? profiles.find((p) => p.id === editingProfileId) ?? null
+        : null,
+    [profiles, editingProfileId],
+  );
+
+  useEffect(() => {
+    if (editingProfileId) {
+      writeSessionDraft<StaffEditDraft>(STAFF_EDIT_DRAFT_KEY, {
+        editingId: editingProfileId,
+        fullName,
+        phone,
+        role,
+        active,
+      });
+    } else {
+      clearSessionDraft(STAFF_EDIT_DRAFT_KEY);
+    }
+  }, [editingProfileId, fullName, phone, role, active]);
+
+  const loadProfiles = useCallback(async (showSkeleton = true) => {
     if (!supabase) return;
-    setLoading(true);
+    if (showSkeleton) setLoading(true);
     setError(null);
 
     const { data, error: queryError } = await supabase
@@ -90,7 +134,7 @@ export function StaffView({
   }, []);
 
   useEffect(() => {
-    loadProfiles();
+    void loadProfiles(true);
   }, [loadProfiles]);
 
   const visibleProfiles = useMemo(() => {
@@ -121,7 +165,7 @@ export function StaffView({
   }, [profiles, roleFilter, searchQuery, sort]);
 
   const openEditModal = (profile: Profile) => {
-    setEditingProfile(profile);
+    setEditingProfileId(profile.id);
     setFullName(profile.full_name ?? '');
     setPhone(profile.phone ?? '');
     setRole(profile.role);
@@ -160,8 +204,9 @@ export function StaffView({
     }
 
     const updatedSelf = editingProfile.id === currentUserId;
-    setEditingProfile(null);
-    await loadProfiles();
+    setEditingProfileId(null);
+    clearSessionDraft(STAFF_EDIT_DRAFT_KEY);
+    await loadProfiles(false);
     if (updatedSelf) {
       onCurrentProfileUpdated();
     }
@@ -233,7 +278,7 @@ export function StaffView({
     setDeleteTarget(null);
     setDeleteConfirmEmail('');
     setActionBanner({ type: 'success', message: msg });
-    await loadProfiles();
+    await loadProfiles(false);
   };
 
   return (
@@ -251,7 +296,7 @@ export function StaffView({
 
         <button
           type="button"
-          onClick={loadProfiles}
+          onClick={() => void loadProfiles(false)}
           className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors self-start sm:self-auto whitespace-nowrap shrink-0"
         >
           <RefreshCw className="w-3.5 h-3.5" />
@@ -330,7 +375,7 @@ export function StaffView({
         <ErrorState
           title="Could not load user profiles"
           message={error}
-          onRetry={loadProfiles}
+          onRetry={() => void loadProfiles(true)}
         />
       ) : visibleProfiles.length === 0 ? (
         <EmptyState
@@ -462,7 +507,12 @@ export function StaffView({
       {/* Edit Profile Modal */}
       <Modal
         open={Boolean(editingProfile)}
-        onClose={() => !saving && setEditingProfile(null)}
+        onClose={() => {
+          if (!saving) {
+            setEditingProfileId(null);
+            clearSessionDraft(STAFF_EDIT_DRAFT_KEY);
+          }
+        }}
         title="Edit Profile"
         description={editingProfile?.email}
       >
@@ -553,7 +603,10 @@ export function StaffView({
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
-              onClick={() => setEditingProfile(null)}
+              onClick={() => {
+                setEditingProfileId(null);
+                clearSessionDraft(STAFF_EDIT_DRAFT_KEY);
+              }}
               disabled={saving}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >

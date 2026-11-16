@@ -20,12 +20,19 @@ import type {
 import {
   CANDIDATE_DOCS_BUCKET,
   formatDbError,
+  formatUploadError,
   generateEducationYears,
   validateAndBuildCvUpload,
   validateAndBuildEducationPayload,
   validateAndBuildWorkPayload,
   type EducationFormInput,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
+import { prepareUploadFile } from '../../utils/imageUpload';
 
 function DoneBadge() {
   return (
@@ -327,8 +334,13 @@ export function CandidateEducationCard({
   education,
   onRefresh,
 }: CandidateEducationCardProps) {
-  const [form, setForm] = useState<EducationFormInput>(() =>
-    buildInitialEducationForm(education),
+  const eduDraftKey = `de_draft_cand_edu_${candidateId}`;
+  const initialEduDraft = useRef<EducationFormInput | null>(
+    readSessionDraft<EducationFormInput>(eduDraftKey),
+  );
+  const eduDirtyRef = useRef(Boolean(initialEduDraft.current));
+  const [form, setForm] = useState<EducationFormInput>(
+    () => initialEduDraft.current ?? buildInitialEducationForm(education),
   );
   const [eduOptions, setEduOptions] = useState<EducationOption[]>([]);
   const [saving, setSaving] = useState(false);
@@ -357,13 +369,26 @@ export function CandidateEducationCard({
   }, []);
 
   useEffect(() => {
-    setForm(buildInitialEducationForm(education));
+    if (!eduDirtyRef.current) {
+      setForm(buildInitialEducationForm(education));
+    }
   }, [education]);
+
+  const updateEduForm = (
+    updater: (prev: EducationFormInput) => EducationFormInput,
+  ) => {
+    eduDirtyRef.current = true;
+    setForm((prev) => {
+      const next = updater(prev);
+      writeSessionDraft(eduDraftKey, next);
+      return next;
+    });
+  };
 
   const maxYear = new Date().getFullYear() + 1;
 
   const handleToggleDiplomaNa = (nextNa: boolean) => {
-    setForm((prev) => ({
+    updateEduForm((prev) => ({
       ...prev,
       diploma_na: nextNa,
       diploma_stream: nextNa ? '' : prev.diploma_stream,
@@ -378,7 +403,7 @@ export function CandidateEducationCard({
 
   const handleToggleHscNa = (nextNa: boolean) => {
     if (nextNa && form.diploma_na) return;
-    setForm((prev) => ({
+    updateEduForm((prev) => ({
       ...prev,
       hsc_na: nextNa,
       hsc_year: nextNa ? '' : prev.hsc_year,
@@ -389,7 +414,7 @@ export function CandidateEducationCard({
   };
 
   const handleToggleGraduationNa = (nextNa: boolean) => {
-    setForm((prev) => ({
+    updateEduForm((prev) => ({
       ...prev,
       graduation_na: nextNa,
       graduation_stream: nextNa ? '' : prev.graduation_stream,
@@ -403,7 +428,7 @@ export function CandidateEducationCard({
   };
 
   const handleTogglePgNa = (nextNa: boolean) => {
-    setForm((prev) => ({
+    updateEduForm((prev) => ({
       ...prev,
       pg_na: nextNa,
       pg_stream: nextNa ? '' : prev.pg_stream,
@@ -443,6 +468,8 @@ export function CandidateEducationCard({
       return;
     }
 
+    eduDirtyRef.current = false;
+    clearSessionDraft(eduDraftKey);
     setSuccessMsg('Education details saved.');
     await onRefresh();
   };
@@ -497,7 +524,7 @@ export function CandidateEducationCard({
                 value={String(form.ssc_year ?? '')}
                 maxYear={maxYear}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, ssc_year: val }));
+                  updateEduForm((p) => ({ ...p, ssc_year: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -519,7 +546,7 @@ export function CandidateEducationCard({
                 placeholder="e.g. 86.50"
                 value={form.ssc_percent}
                 onChange={(e) => {
-                  setForm((p) => ({ ...p, ssc_percent: e.target.value }));
+                  updateEduForm((p) => ({ ...p, ssc_percent: e.target.value }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -561,7 +588,7 @@ export function CandidateEducationCard({
                 maxYear={maxYear}
                 disabled={form.hsc_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, hsc_year: val }));
+                  updateEduForm((p) => ({ ...p, hsc_year: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -584,7 +611,7 @@ export function CandidateEducationCard({
                 placeholder="e.g. 82.40"
                 value={form.hsc_percent}
                 onChange={(e) => {
-                  setForm((p) => ({ ...p, hsc_percent: e.target.value }));
+                  updateEduForm((p) => ({ ...p, hsc_percent: e.target.value }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -622,7 +649,7 @@ export function CandidateEducationCard({
                 value={form.diploma_stream}
                 disabled={form.diploma_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, diploma_stream: val }));
+                  updateEduForm((p) => ({ ...p, diploma_stream: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -641,7 +668,7 @@ export function CandidateEducationCard({
                 maxYear={maxYear}
                 disabled={form.diploma_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, diploma_year: val }));
+                  updateEduForm((p) => ({ ...p, diploma_year: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -664,7 +691,7 @@ export function CandidateEducationCard({
                 placeholder="e.g. 78.25"
                 value={form.diploma_percent}
                 onChange={(e) => {
-                  setForm((p) => ({ ...p, diploma_percent: e.target.value }));
+                  updateEduForm((p) => ({ ...p, diploma_percent: e.target.value }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -702,7 +729,7 @@ export function CandidateEducationCard({
                 value={form.graduation_stream}
                 disabled={form.graduation_na}
                 onChange={(val) => {
-                  setForm((p) => ({
+                  updateEduForm((p) => ({
                     ...p,
                     graduation_stream: val,
                   }));
@@ -726,7 +753,7 @@ export function CandidateEducationCard({
                 value={form.graduation_degree}
                 disabled={form.graduation_na}
                 onChange={(val) => {
-                  setForm((p) => ({
+                  updateEduForm((p) => ({
                     ...p,
                     graduation_degree: val,
                   }));
@@ -748,7 +775,7 @@ export function CandidateEducationCard({
                 maxYear={maxYear}
                 disabled={form.graduation_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, graduation_year: val }));
+                  updateEduForm((p) => ({ ...p, graduation_year: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -771,7 +798,7 @@ export function CandidateEducationCard({
                 placeholder="e.g. 76.50"
                 value={form.graduation_percent}
                 onChange={(e) => {
-                  setForm((p) => ({
+                  updateEduForm((p) => ({
                     ...p,
                     graduation_percent: e.target.value,
                   }));
@@ -795,7 +822,7 @@ export function CandidateEducationCard({
                 value={form.graduation_university}
                 disabled={form.graduation_na}
                 onChange={(val) => {
-                  setForm((p) => ({
+                  updateEduForm((p) => ({
                     ...p,
                     graduation_university: val,
                   }));
@@ -836,7 +863,7 @@ export function CandidateEducationCard({
                 value={form.pg_stream}
                 disabled={form.pg_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, pg_stream: val }));
+                  updateEduForm((p) => ({ ...p, pg_stream: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -857,7 +884,7 @@ export function CandidateEducationCard({
                 value={form.pg_degree}
                 disabled={form.pg_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, pg_degree: val }));
+                  updateEduForm((p) => ({ ...p, pg_degree: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -876,7 +903,7 @@ export function CandidateEducationCard({
                 maxYear={maxYear}
                 disabled={form.pg_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, pg_year: val }));
+                  updateEduForm((p) => ({ ...p, pg_year: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -899,7 +926,7 @@ export function CandidateEducationCard({
                 placeholder="e.g. 81.00"
                 value={form.pg_percent}
                 onChange={(e) => {
-                  setForm((p) => ({ ...p, pg_percent: e.target.value }));
+                  updateEduForm((p) => ({ ...p, pg_percent: e.target.value }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -920,7 +947,7 @@ export function CandidateEducationCard({
                 value={form.pg_university}
                 disabled={form.pg_na}
                 onChange={(val) => {
-                  setForm((p) => ({ ...p, pg_university: val }));
+                  updateEduForm((p) => ({ ...p, pg_university: val }));
                   if (error) setError(null);
                 }}
                 className={inputClass}
@@ -971,39 +998,67 @@ interface CandidateWorkCardProps {
   onRefresh: () => Promise<void>;
 }
 
+interface WorkDraft {
+  workType: WorkTypeValue;
+  totalExp: string;
+  sapConsExp: string;
+  sapUserExp: string;
+  domainExp: string;
+  currentCtc: string;
+  noticeMonths: string;
+}
+
 export function CandidateWorkCard({
   candidateId,
   work,
   onRefresh,
 }: CandidateWorkCardProps) {
+  const workDraftKey = `de_draft_cand_work_${candidateId}`;
+  const initialWorkDraft = useRef<WorkDraft | null>(
+    readSessionDraft<WorkDraft>(workDraftKey),
+  );
+  const workDirtyRef = useRef(Boolean(initialWorkDraft.current));
+
   const [workType, setWorkType] = useState<WorkTypeValue>(
-    work?.work_type ?? 'fresher',
+    () => initialWorkDraft.current?.workType ?? work?.work_type ?? 'fresher',
   );
   const [totalExp, setTotalExp] = useState(
-    work?.total_exp_years != null ? String(work.total_exp_years) : '',
+    () =>
+      initialWorkDraft.current?.totalExp ??
+      (work?.total_exp_years != null ? String(work.total_exp_years) : ''),
   );
   const [sapConsExp, setSapConsExp] = useState(
-    work?.sap_consultant_exp_years != null
-      ? String(work.sap_consultant_exp_years)
-      : '',
+    () =>
+      initialWorkDraft.current?.sapConsExp ??
+      (work?.sap_consultant_exp_years != null
+        ? String(work.sap_consultant_exp_years)
+        : ''),
   );
   const [sapUserExp, setSapUserExp] = useState(
-    work?.sap_end_user_exp_years != null
-      ? String(work.sap_end_user_exp_years)
-      : '',
+    () =>
+      initialWorkDraft.current?.sapUserExp ??
+      (work?.sap_end_user_exp_years != null
+        ? String(work.sap_end_user_exp_years)
+        : ''),
   );
   const [domainExp, setDomainExp] = useState(
-    work?.relevant_domain_exp_years != null
-      ? String(work.relevant_domain_exp_years)
-      : '',
+    () =>
+      initialWorkDraft.current?.domainExp ??
+      (work?.relevant_domain_exp_years != null
+        ? String(work.relevant_domain_exp_years)
+        : ''),
   );
   const [currentCtc, setCurrentCtc] = useState(
-    work?.current_ctc_lakhs != null ? String(work.current_ctc_lakhs) : '',
+    () =>
+      initialWorkDraft.current?.currentCtc ??
+      (work?.current_ctc_lakhs != null ? String(work.current_ctc_lakhs) : ''),
   );
   const [noticeMonths, setNoticeMonths] = useState(
-    work?.notice_period_months != null
-      ? String(work.notice_period_months)
-      : '',
+    () =>
+      initialWorkDraft.current?.noticeMonths ??
+      (work?.notice_period_months != null
+        ? String(work.notice_period_months)
+        : ''),
   );
 
   const [saving, setSaving] = useState(false);
@@ -1011,34 +1066,59 @@ export function CandidateWorkCard({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    setWorkType(work?.work_type ?? 'fresher');
-    setTotalExp(
-      work?.total_exp_years != null ? String(work.total_exp_years) : '',
-    );
-    setSapConsExp(
-      work?.sap_consultant_exp_years != null
-        ? String(work.sap_consultant_exp_years)
-        : '',
-    );
-    setSapUserExp(
-      work?.sap_end_user_exp_years != null
-        ? String(work.sap_end_user_exp_years)
-        : '',
-    );
-    setDomainExp(
-      work?.relevant_domain_exp_years != null
-        ? String(work.relevant_domain_exp_years)
-        : '',
-    );
-    setCurrentCtc(
-      work?.current_ctc_lakhs != null ? String(work.current_ctc_lakhs) : '',
-    );
-    setNoticeMonths(
-      work?.notice_period_months != null
-        ? String(work.notice_period_months)
-        : '',
-    );
+    if (!workDirtyRef.current) {
+      setWorkType(work?.work_type ?? 'fresher');
+      setTotalExp(
+        work?.total_exp_years != null ? String(work.total_exp_years) : '',
+      );
+      setSapConsExp(
+        work?.sap_consultant_exp_years != null
+          ? String(work.sap_consultant_exp_years)
+          : '',
+      );
+      setSapUserExp(
+        work?.sap_end_user_exp_years != null
+          ? String(work.sap_end_user_exp_years)
+          : '',
+      );
+      setDomainExp(
+        work?.relevant_domain_exp_years != null
+          ? String(work.relevant_domain_exp_years)
+          : '',
+      );
+      setCurrentCtc(
+        work?.current_ctc_lakhs != null ? String(work.current_ctc_lakhs) : '',
+      );
+      setNoticeMonths(
+        work?.notice_period_months != null
+          ? String(work.notice_period_months)
+          : '',
+      );
+    }
   }, [work]);
+
+  useEffect(() => {
+    if (workDirtyRef.current) {
+      writeSessionDraft<WorkDraft>(workDraftKey, {
+        workType,
+        totalExp,
+        sapConsExp,
+        sapUserExp,
+        domainExp,
+        currentCtc,
+        noticeMonths,
+      });
+    }
+  }, [
+    workDraftKey,
+    workType,
+    totalExp,
+    sapConsExp,
+    sapUserExp,
+    domainExp,
+    currentCtc,
+    noticeMonths,
+  ]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1076,6 +1156,8 @@ export function CandidateWorkCard({
       return;
     }
 
+    workDirtyRef.current = false;
+    clearSessionDraft(workDraftKey);
     setSuccessMsg('Work background saved.');
     await onRefresh();
   };
@@ -1146,6 +1228,7 @@ export function CandidateWorkCard({
                   value={opt.value}
                   checked={selected}
                   onChange={() => {
+                    workDirtyRef.current = true;
                     setWorkType(opt.value);
                     if (error) setError(null);
                     if (successMsg) setSuccessMsg(null);
@@ -1187,6 +1270,7 @@ export function CandidateWorkCard({
                   placeholder="e.g. 4.5"
                   value={totalExp}
                   onChange={(e) => {
+                    workDirtyRef.current = true;
                     setTotalExp(e.target.value);
                     if (error) setError(null);
                   }}
@@ -1210,6 +1294,7 @@ export function CandidateWorkCard({
                   placeholder="e.g. 1.5"
                   value={sapConsExp}
                   onChange={(e) => {
+                    workDirtyRef.current = true;
                     setSapConsExp(e.target.value);
                     if (error) setError(null);
                   }}
@@ -1233,6 +1318,7 @@ export function CandidateWorkCard({
                   placeholder="e.g. 2.0"
                   value={sapUserExp}
                   onChange={(e) => {
+                    workDirtyRef.current = true;
                     setSapUserExp(e.target.value);
                     if (error) setError(null);
                   }}
@@ -1256,6 +1342,7 @@ export function CandidateWorkCard({
                   placeholder="e.g. 3.0"
                   value={domainExp}
                   onChange={(e) => {
+                    workDirtyRef.current = true;
                     setDomainExp(e.target.value);
                     if (error) setError(null);
                   }}
@@ -1278,6 +1365,7 @@ export function CandidateWorkCard({
                   placeholder="e.g. 8.5"
                   value={currentCtc}
                   onChange={(e) => {
+                    workDirtyRef.current = true;
                     setCurrentCtc(e.target.value);
                     if (error) setError(null);
                   }}
@@ -1301,6 +1389,7 @@ export function CandidateWorkCard({
                   placeholder="e.g. 2"
                   value={noticeMonths}
                   onChange={(e) => {
+                    workDirtyRef.current = true;
                     setNoticeMonths(e.target.value);
                     if (error) setError(null);
                   }}
@@ -1365,86 +1454,95 @@ export function CandidateCvCard({
   const [retryFile, setRetryFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const performCvUpload = async (file: File) => {
+  const performCvUpload = async (rawFile: File) => {
     const client = supabase;
     if (!client) return;
 
-    const validation = validateAndBuildCvUpload(candidateId, file);
-    if (!validation.ok) {
-      setError(validation.error);
-      return;
-    }
-
     setUploading(true);
     setError(null);
-    setRetryFile(file);
+    setRetryFile(rawFile);
 
-    const oldStoragePath = cv?.storage_path ?? null;
+    try {
+      const preparedFile = await prepareUploadFile(rawFile);
+      const validation = validateAndBuildCvUpload(candidateId, preparedFile);
+      if (!validation.ok) {
+        setError(validation.error);
+        return;
+      }
 
-    // 1. Upload new file with upsert: false
-    const { error: uploadErr } = await client.storage
-      .from(CANDIDATE_DOCS_BUCKET)
-      .upload(validation.storagePath, file, {
-        upsert: false,
-        contentType: file.type || undefined,
-      });
+      const oldStoragePath = cv?.storage_path ?? null;
 
-    if (uploadErr) {
-      setUploading(false);
-      setError(formatDbError(uploadErr));
-      return;
-    }
+      // 1. Upload new file with upsert: false
+      const { error: uploadErr } = await client.storage
+        .from(CANDIDATE_DOCS_BUCKET)
+        .upload(validation.storagePath, preparedFile, {
+          upsert: false,
+          contentType: preparedFile.type || undefined,
+        });
 
-    // 2. Insert or update candidate_cv row
-    if (cv) {
-      const { error: updateErr } = await client
-        .from('candidate_cv')
-        .update({
+      if (uploadErr) {
+        setError(formatUploadError(uploadErr));
+        return;
+      }
+
+      // 2. Insert or update candidate_cv row
+      if (cv) {
+        const { error: updateErr } = await client
+          .from('candidate_cv')
+          .update({
+            storage_path: validation.storagePath,
+            file_name: validation.fileName,
+          })
+          .eq('candidate_id', candidateId);
+
+        if (updateErr) {
+          setError(formatUploadError(updateErr));
+          return;
+        }
+
+        // 3. Delete old file from storage (ignore errors if delete fails)
+        if (oldStoragePath && oldStoragePath !== validation.storagePath) {
+          try {
+            await client.storage
+              .from(CANDIDATE_DOCS_BUCKET)
+              .remove([oldStoragePath]);
+          } catch {
+            // Ignore storage cleanup errors
+          }
+        }
+      } else {
+        const { error: insertErr } = await client.from('candidate_cv').insert({
+          candidate_id: candidateId,
           storage_path: validation.storagePath,
           file_name: validation.fileName,
-        })
-        .eq('candidate_id', candidateId);
+        });
 
-      if (updateErr) {
-        setUploading(false);
-        setError(formatDbError(updateErr));
-        return;
-      }
-
-      // 3. Delete old file from storage (ignore errors if delete fails)
-      if (oldStoragePath && oldStoragePath !== validation.storagePath) {
-        try {
-          await client.storage
-            .from(CANDIDATE_DOCS_BUCKET)
-            .remove([oldStoragePath]);
-        } catch {
-          // Ignore storage cleanup errors
+        if (insertErr) {
+          setError(formatUploadError(insertErr));
+          return;
         }
       }
-    } else {
-      const { error: insertErr } = await client.from('candidate_cv').insert({
-        candidate_id: candidateId,
-        storage_path: validation.storagePath,
-        file_name: validation.fileName,
-      });
 
-      if (insertErr) {
-        setUploading(false);
-        setError(formatDbError(insertErr));
-        return;
+      setRetryFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
       }
+      await onRefresh();
+    } catch (err) {
+      setError(
+        formatUploadError(
+          err,
+          typeof navigator !== 'undefined' && navigator.onLine === false,
+        ),
+      );
+    } finally {
+      setUploading(false);
     }
-
-    setUploading(false);
-    setRetryFile(null);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
-    await onRefresh();
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     void performCvUpload(file);
   };
@@ -1474,6 +1572,21 @@ export function CandidateCvCard({
 
         {cv ? <DoneBadge /> : <PendingBadge />}
       </div>
+
+      {uploading && (
+        <div
+          role="status"
+          className="p-3 bg-blue-50/80 border border-blue-200 rounded-lg space-y-2"
+        >
+          <div className="flex items-center gap-2 text-xs font-medium text-blue-900">
+            <span className="w-3.5 h-3.5 border-2 border-blue-300 border-t-blue-700 rounded-full animate-spin shrink-0" />
+            <span>Uploading CV…</span>
+          </div>
+          <div className="h-1.5 w-full bg-blue-100 rounded-full overflow-hidden">
+            <div className="h-full w-2/3 bg-blue-600 rounded-full animate-pulse" />
+          </div>
+        </div>
+      )}
 
       {error && (
         <div

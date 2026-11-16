@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import {
   AdminLayout,
@@ -36,8 +36,34 @@ import { SmePortal } from './components/sme/SmePortal';
 import { ErrorState } from './components/ui/States';
 import { envCheck, supabase } from './lib/supabase';
 import type { Profile } from './types/database';
-import { formatDbError, resolvePortalArea } from './utils/domain';
+import {
+  formatDbError,
+  resolveAuthStateChangeAction,
+  resolvePortalArea,
+  sanitizeStoredAdminSection,
+} from './utils/domain';
+import {
+  clearAllAppSessionDrafts,
+  readSessionDraft,
+  writeSessionDraft,
+} from './utils/formDraft';
 import { useTheme } from './utils/theme';
+
+interface StoredAdminNav {
+  activeSection: AdminSection;
+  selectedBatchId: string | null;
+  selectedBatchCode: string | null;
+  selectedCandidateId: string | null;
+  selectedCandidateCode: string | null;
+  selectedTicketId: string | null;
+  selectedTicketCode: string | null;
+  selectedOpportunityId: string | null;
+  selectedOpportunityLabel: string | null;
+}
+
+function getAdminNavStorageKey(userId: string) {
+  return `de_admin_nav_${userId}`;
+}
 
 export default function App() {
   useTheme();
@@ -46,6 +72,7 @@ export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [initialLoadDone, setInitialLoadDone] = useState(!envCheck.valid);
   const [loggingOut, setLoggingOut] = useState(false);
   const [isRecoveryRoute, setIsRecoveryRoute] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -82,6 +109,31 @@ export default function App() {
     null,
   );
 
+  const currentUserIdRef = useRef<string | null>(null);
+  const profileLoadedRef = useRef<boolean>(false);
+  const inFlightProfileUserRef = useRef<string | null>(null);
+  const hasCompletedInitialLoadRef = useRef<boolean>(!envCheck.valid);
+  const restoredAdminNavForUserRef = useRef<string | null>(null);
+
+  const markInitialLoadDone = useCallback(() => {
+    if (!hasCompletedInitialLoadRef.current) {
+      hasCompletedInitialLoadRef.current = true;
+      setInitialLoadDone(true);
+    }
+  }, []);
+
+  const resetAdminNavigation = useCallback(() => {
+    setSelectedBatchId(null);
+    setSelectedBatchCode(null);
+    setSelectedCandidateId(null);
+    setSelectedCandidateCode(null);
+    setSelectedTicketId(null);
+    setSelectedTicketCode(null);
+    setSelectedOpportunityId(null);
+    setSelectedOpportunityLabel(null);
+    setActiveSection('dashboard');
+  }, []);
+
   const loadOpenTicketsCount = useCallback(async () => {
     if (!supabase) return;
     const { data, error } = await supabase
@@ -95,30 +147,85 @@ export default function App() {
     }
   }, []);
 
-  const loadUserProfile = useCallback(async (userId: string) => {
-    if (!supabase) return;
-    setProfileLoading(true);
-    setProfileError(null);
+  const loadUserProfile = useCallback(
+    async (userId: string, options?: { silent?: boolean; force?: boolean }) => {
+      if (!supabase) return;
+      if (inFlightProfileUserRef.current === userId && !options?.force) {
+        return;
+      }
 
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('id, role, full_name, email, phone, active')
-      .eq('id', userId)
-      .maybeSingle();
+      inFlightProfileUserRef.current = userId;
+      const silent =
+        Boolean(options?.silent) || hasCompletedInitialLoadRef.current;
+      if (!silent) {
+        setProfileLoading(true);
+      }
+      setProfileError(null);
 
-    if (error) {
-      setProfileError(formatDbError(error));
-      setProfileLoading(false);
-      return;
-    }
+      try {
+        const { data, error } = await supabase
+          .from('profiles')
+          .select('id, role, full_name, email, phone, active')
+          .eq('id', userId)
+          .maybeSingle();
 
-    const userProfile = (data as Profile | null) ?? null;
-    setProfile(userProfile);
-    if (userProfile?.role === 'admin') {
-      void loadOpenTicketsCount();
-    }
-    setProfileLoading(false);
-  }, [loadOpenTicketsCount]);
+        if (currentUserIdRef.current !== userId) {
+          return;
+        }
+
+        if (error) {
+          if (!silent || !profileLoadedRef.current) {
+            setProfileError(formatDbError(error));
+          }
+          return;
+        }
+
+        const userProfile = (data as Profile | null) ?? null;
+        profileLoadedRef.current = Boolean(userProfile);
+        setProfile(userProfile);
+        if (userProfile?.role === 'admin') {
+          if (restoredAdminNavForUserRef.current !== userId) {
+            restoredAdminNavForUserRef.current = userId;
+            const stored = readSessionDraft<StoredAdminNav>(
+              getAdminNavStorageKey(userId),
+            );
+            if (stored) {
+              const safeSection = sanitizeStoredAdminSection(
+                stored.activeSection,
+              );
+              if (safeSection) {
+                setActiveSection(safeSection);
+                setSelectedBatchId(stored.selectedBatchId ?? null);
+                setSelectedBatchCode(stored.selectedBatchCode ?? null);
+                setSelectedCandidateId(stored.selectedCandidateId ?? null);
+                setSelectedCandidateCode(stored.selectedCandidateCode ?? null);
+                setSelectedTicketId(stored.selectedTicketId ?? null);
+                setSelectedTicketCode(stored.selectedTicketCode ?? null);
+                setSelectedOpportunityId(stored.selectedOpportunityId ?? null);
+                setSelectedOpportunityLabel(
+                  stored.selectedOpportunityLabel ?? null,
+                );
+              }
+            }
+          }
+          void loadOpenTicketsCount();
+        }
+      } catch (err) {
+        if (currentUserIdRef.current === userId) {
+          if (!silent || !profileLoadedRef.current) {
+            setProfileError(formatDbError(err));
+          }
+        }
+      } finally {
+        if (inFlightProfileUserRef.current === userId) {
+          inFlightProfileUserRef.current = null;
+        }
+        setProfileLoading(false);
+        markInitialLoadDone();
+      }
+    },
+    [loadOpenTicketsCount, markInitialLoadDone],
+  );
 
   useEffect(() => {
     if (!supabase) return;
@@ -127,27 +234,93 @@ export default function App() {
 
     supabase.auth.getSession().then(({ data }) => {
       if (!mounted) return;
+      const nextUserId = data.session?.user?.id ?? null;
+
+      if (!nextUserId) {
+        currentUserIdRef.current = null;
+        setSession(null);
+        setAuthLoading(false);
+        markInitialLoadDone();
+        return;
+      }
+
+      if (
+        currentUserIdRef.current === nextUserId &&
+        (inFlightProfileUserRef.current === nextUserId ||
+          profileLoadedRef.current ||
+          hasCompletedInitialLoadRef.current)
+      ) {
+        setAuthLoading(false);
+        return;
+      }
+
+      currentUserIdRef.current = nextUserId;
       setSession(data.session);
       setAuthLoading(false);
-      if (data.session?.user?.id) {
-        void loadUserProfile(data.session.user.id);
-      }
+      void loadUserProfile(nextUserId, {
+        silent: hasCompletedInitialLoadRef.current || profileLoadedRef.current,
+      });
     });
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!mounted) return;
-      if (event === 'PASSWORD_RECOVERY') {
+
+      const nextUserId = nextSession?.user?.id ?? null;
+      const action = resolveAuthStateChangeAction(
+        event,
+        currentUserIdRef.current,
+        nextUserId,
+        profileLoadedRef.current,
+      );
+
+      if (action === 'recovery') {
+        currentUserIdRef.current = nextUserId;
         setIsRecoveryRoute(true);
+        setSession(nextSession);
+        setAuthLoading(false);
+        markInitialLoadDone();
+        return;
       }
-      setSession(nextSession);
-      setAuthLoading(false);
-      if (nextSession?.user?.id) {
-        void loadUserProfile(nextSession.user.id);
-      } else {
+
+      if (action === 'sign_out') {
+        currentUserIdRef.current = null;
+        profileLoadedRef.current = false;
+        inFlightProfileUserRef.current = null;
+        restoredAdminNavForUserRef.current = null;
+        clearAllAppSessionDrafts();
+        resetAdminNavigation();
+        setSession(null);
         setProfile(null);
         setProfileError(null);
+        setAuthLoading(false);
+        setProfileLoading(false);
+        markInitialLoadDone();
+        return;
+      }
+
+      if (action === 'ignore_same_user') {
+        // Tab focus/visibility regain or token refresh for the exact same user:
+        // do literally nothing so current screens, modals, and unsaved form state remain untouched.
+        return;
+      }
+
+      const prevUserId = currentUserIdRef.current;
+      if (prevUserId && prevUserId !== nextUserId) {
+        clearAllAppSessionDrafts();
+        restoredAdminNavForUserRef.current = null;
+        resetAdminNavigation();
+      }
+
+      currentUserIdRef.current = nextUserId;
+      profileLoadedRef.current = false;
+      setSession(nextSession);
+      setAuthLoading(false);
+      if (nextUserId) {
+        void loadUserProfile(nextUserId);
+      } else {
+        markInitialLoadDone();
       }
     });
 
@@ -155,21 +328,50 @@ export default function App() {
       mounted = false;
       subscription.unsubscribe();
     };
-  }, [loadUserProfile]);
+  }, [loadUserProfile, markInitialLoadDone, resetAdminNavigation]);
+
+  useEffect(() => {
+    const userId = session?.user?.id;
+    if (!userId || profile?.role !== 'admin') return;
+    writeSessionDraft<StoredAdminNav>(getAdminNavStorageKey(userId), {
+      activeSection,
+      selectedBatchId,
+      selectedBatchCode,
+      selectedCandidateId,
+      selectedCandidateCode,
+      selectedTicketId,
+      selectedTicketCode,
+      selectedOpportunityId,
+      selectedOpportunityLabel,
+    });
+  }, [
+    session?.user?.id,
+    profile?.role,
+    activeSection,
+    selectedBatchId,
+    selectedBatchCode,
+    selectedCandidateId,
+    selectedCandidateCode,
+    selectedTicketId,
+    selectedTicketCode,
+    selectedOpportunityId,
+    selectedOpportunityLabel,
+  ]);
 
   const handleLogout = async () => {
     if (!supabase) return;
     setLoggingOut(true);
     await supabase.auth.signOut();
+    currentUserIdRef.current = null;
+    profileLoadedRef.current = false;
+    inFlightProfileUserRef.current = null;
+    restoredAdminNavForUserRef.current = null;
+    clearAllAppSessionDrafts();
     setLoggingOut(false);
+    setSession(null);
     setProfile(null);
-    setSelectedBatchId(null);
-    setSelectedCandidateId(null);
-    setSelectedTicketId(null);
-    setSelectedTicketCode(null);
-    setSelectedOpportunityId(null);
-    setSelectedOpportunityLabel(null);
-    setActiveSection('dashboard');
+    setProfileError(null);
+    resetAdminNavigation();
   };
 
   const handleNavigateSection = useCallback(
@@ -351,8 +553,8 @@ export default function App() {
     );
   }
 
-  // 3. Session initialization loading
-  if (authLoading || (session && profileLoading)) {
+  // 3. First-load session initialization loading (never shown again after first load)
+  if (!initialLoadDone && (authLoading || (session && profileLoading))) {
     return (
       <main
         role="status"
@@ -367,8 +569,11 @@ export default function App() {
     );
   }
 
-  // 4. Unauthenticated -> Login screen
-  if (!session) {
+  // 4. Unauthenticated (or signing in cleanly from login screen before profile resolves) -> Login screen
+  if (
+    !session ||
+    (!profile && !profileError && inFlightProfileUserRef.current === session.user.id)
+  ) {
     return <LoginScreen />;
   }
 
@@ -500,7 +705,9 @@ export default function App() {
       {activeSection === 'staff' && (
         <StaffView
           currentUserId={session.user.id}
-          onCurrentProfileUpdated={() => void loadUserProfile(session.user.id)}
+          onCurrentProfileUpdated={() =>
+            void loadUserProfile(session.user.id, { silent: true })
+          }
         />
       )}
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, AlertTriangle, CheckCircle2, Search, Trash2, UserPlus, X } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type {
@@ -24,6 +24,11 @@ import {
   formatDurationMinutes,
   sortSessionsNewestFirst,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Modal } from '../ui/Modal';
 import {
@@ -58,12 +63,34 @@ const STATUS_STYLES: Record<Candidate['status'], string> = {
   dropped: 'text-red-700',
 };
 
+interface BatchEditDraft {
+  open: boolean;
+  moduleId: string;
+  mode: 'online' | 'offline';
+  startDate: string;
+  endDate: string;
+  location: string;
+}
+
+function getBatchEditDraftKey(batchId: string) {
+  return `de_draft_batch_edit_${batchId}`;
+}
+
 export function BatchDetailView({
   batchId,
   onBack,
   onSelectCandidate,
   onBatchCodeLoaded,
 }: BatchDetailViewProps) {
+  const initialEditDraft = useMemo(
+    () => readSessionDraft<BatchEditDraft>(getBatchEditDraftKey(batchId)),
+    [batchId],
+  );
+  const onBatchCodeLoadedRef = useRef(onBatchCodeLoaded);
+  useEffect(() => {
+    onBatchCodeLoadedRef.current = onBatchCodeLoaded;
+  }, [onBatchCodeLoaded]);
+
   const [batch, setBatch] = useState<Batch | null>(null);
   const [allModules, setAllModules] = useState<Module[]>([]);
   const [moduleInfo, setModuleInfo] = useState<Module | null>(null);
@@ -90,12 +117,24 @@ export function BatchDetailView({
   const [removingSme, setRemovingSme] = useState(false);
 
   // Edit Batch modal (never edits timetable_status, batch_code, serial, or fy_label)
-  const [editBatchOpen, setEditBatchOpen] = useState(false);
-  const [editModuleId, setEditModuleId] = useState('');
-  const [editMode, setEditMode] = useState<'online' | 'offline'>('online');
-  const [editStartDate, setEditStartDate] = useState('');
-  const [editEndDate, setEditEndDate] = useState('');
-  const [editLocation, setEditLocation] = useState('');
+  const [editBatchOpen, setEditBatchOpen] = useState<boolean>(
+    () => Boolean(initialEditDraft?.open),
+  );
+  const [editModuleId, setEditModuleId] = useState<string>(
+    () => initialEditDraft?.moduleId ?? '',
+  );
+  const [editMode, setEditMode] = useState<'online' | 'offline'>(
+    () => initialEditDraft?.mode ?? 'online',
+  );
+  const [editStartDate, setEditStartDate] = useState<string>(
+    () => initialEditDraft?.startDate ?? '',
+  );
+  const [editEndDate, setEditEndDate] = useState<string>(
+    () => initialEditDraft?.endDate ?? '',
+  );
+  const [editLocation, setEditLocation] = useState<string>(
+    () => initialEditDraft?.location ?? '',
+  );
   const [savingBatch, setSavingBatch] = useState(false);
   const [editBatchError, setEditBatchError] = useState<string | null>(null);
 
@@ -110,13 +149,38 @@ export function BatchDetailView({
     dir: SortDirection;
   }>({ field: 'candidate_code', dir: 'asc' });
 
-  const loadBatchDetails = useCallback(async (): Promise<{
-    batch: Batch;
-    candidates: Candidate[];
-  } | null> => {
-    if (!supabase) return null;
-    setLoading(true);
-    setError(null);
+  useEffect(() => {
+    const key = getBatchEditDraftKey(batchId);
+    if (editBatchOpen) {
+      writeSessionDraft<BatchEditDraft>(key, {
+        open: true,
+        moduleId: editModuleId,
+        mode: editMode,
+        startDate: editStartDate,
+        endDate: editEndDate,
+        location: editLocation,
+      });
+    } else {
+      clearSessionDraft(key);
+    }
+  }, [
+    batchId,
+    editBatchOpen,
+    editModuleId,
+    editMode,
+    editStartDate,
+    editEndDate,
+    editLocation,
+  ]);
+
+  const loadBatchDetails = useCallback(
+    async (showSkeleton = true): Promise<{
+      batch: Batch;
+      candidates: Candidate[];
+    } | null> => {
+      if (!supabase) return null;
+      if (showSkeleton) setLoading(true);
+      setError(null);
 
     const { data: batchData, error: batchErr } = await supabase
       .from('batches')
@@ -134,7 +198,7 @@ export function BatchDetailView({
 
     const loadedBatch = batchData as Batch;
     setBatch(loadedBatch);
-    onBatchCodeLoaded?.(loadedBatch.batch_code);
+    onBatchCodeLoadedRef.current?.(loadedBatch.batch_code);
 
     const [
       modRes,
@@ -218,11 +282,11 @@ export function BatchDetailView({
     );
     setLoading(false);
     return { batch: loadedBatch, candidates: loadedCandidates };
-  }, [batchId, onBatchCodeLoaded]);
+  }, [batchId]);
 
   useEffect(() => {
     setBatchIdChangeNotice(null);
-    void loadBatchDetails();
+    void loadBatchDetails(true);
   }, [loadBatchDetails]);
 
   const editableModules = useMemo(
@@ -378,7 +442,7 @@ export function BatchDetailView({
       return;
     }
 
-    await loadBatchDetails();
+    await loadBatchDetails(false);
   };
 
   const handleConfirmRemoveSme = async () => {
@@ -401,7 +465,7 @@ export function BatchDetailView({
       return;
     }
 
-    await loadBatchDetails();
+    await loadBatchDetails(false);
   };
 
   const openEditBatchModal = () => {
@@ -438,6 +502,7 @@ export function BatchDetailView({
     }
 
     if (!built.hasChanges) {
+      clearSessionDraft(getBatchEditDraftKey(batchId));
       setEditBatchOpen(false);
       return;
     }
@@ -458,8 +523,9 @@ export function BatchDetailView({
       return;
     }
 
+    clearSessionDraft(getBatchEditDraftKey(batchId));
     setEditBatchOpen(false);
-    const reloaded = await loadBatchDetails();
+    const reloaded = await loadBatchDetails(false);
     if (reloaded && reloaded.batch.batch_code !== oldBatchCode) {
       setBatchIdChangeNotice(
         `Batch ID changed from ${oldBatchCode} to ${reloaded.batch.batch_code}. ${reloaded.candidates.length} candidate IDs were updated.`,

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -26,6 +26,11 @@ import {
   formatInr,
   hasCandidateFeePlan,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { DocumentPreviewModal } from '../ui/DocumentWidgets';
 import { InstallmentStateBadge, PaymentStatusBadge } from '../ui/FeeWidgets';
@@ -39,12 +44,29 @@ interface CandidateFeesSectionProps {
   onFeesUpdated?: () => void;
 }
 
+interface FeePlanDraft {
+  totalFee: string;
+  discount: string;
+  note: string;
+}
+
+interface FeeInstallmentDraft {
+  open: boolean;
+  editingInstallmentId: string | null;
+  seq: string;
+  dueDate: string;
+  amount: string;
+}
+
 export function CandidateFeesSection({
   candidateId,
   adminUserId,
   candidateLabel,
   onFeesUpdated,
 }: CandidateFeesSectionProps) {
+  const planDraftKey = `de_draft_fee_plan_${candidateId}`;
+  const instDraftKey = `de_draft_fee_inst_${candidateId}`;
+
   const [feePlan, setFeePlan] = useState<FeePlan | null>(null);
   const [feeSummary, setFeeSummary] = useState<CandidateFeesSummary | null>(
     null,
@@ -59,9 +81,19 @@ export function CandidateFeesSection({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Fee Plan Form
-  const [totalFeeInput, setTotalFeeInput] = useState('');
-  const [discountInput, setDiscountInput] = useState('0');
-  const [noteInput, setNoteInput] = useState('');
+  const initialPlanDraft = useRef<FeePlanDraft | null>(
+    readSessionDraft<FeePlanDraft>(planDraftKey),
+  );
+  const planDirtyRef = useRef(Boolean(initialPlanDraft.current));
+  const [totalFeeInput, setTotalFeeInput] = useState(
+    () => initialPlanDraft.current?.totalFee ?? '',
+  );
+  const [discountInput, setDiscountInput] = useState(
+    () => initialPlanDraft.current?.discount ?? '0',
+  );
+  const [noteInput, setNoteInput] = useState(
+    () => initialPlanDraft.current?.note ?? '',
+  );
   const [planSaving, setPlanSaving] = useState(false);
   const [planFeedback, setPlanFeedback] = useState<{
     type: 'error' | 'success';
@@ -69,14 +101,65 @@ export function CandidateFeesSection({
   } | null>(null);
 
   // Installment Editor Modal & Delete Confirmation
-  const [instModalOpen, setInstModalOpen] = useState(false);
-  const [editingInstallment, setEditingInstallment] =
-    useState<Installment | null>(null);
-  const [instSeqInput, setInstSeqInput] = useState('1');
-  const [instDueDateInput, setInstDueDateInput] = useState('');
-  const [instAmountInput, setInstAmountInput] = useState('');
+  const initialInstDraft = useRef<FeeInstallmentDraft | null>(
+    readSessionDraft<FeeInstallmentDraft>(instDraftKey),
+  );
+  const [instModalOpen, setInstModalOpen] = useState(
+    () => Boolean(initialInstDraft.current?.open),
+  );
+  const [editingInstallmentId, setEditingInstallmentId] = useState<string | null>(
+    () => initialInstDraft.current?.editingInstallmentId ?? null,
+  );
+  const [instSeqInput, setInstSeqInput] = useState(
+    () => initialInstDraft.current?.seq ?? '1',
+  );
+  const [instDueDateInput, setInstDueDateInput] = useState(
+    () => initialInstDraft.current?.dueDate ?? '',
+  );
+  const [instAmountInput, setInstAmountInput] = useState(
+    () => initialInstDraft.current?.amount ?? '',
+  );
   const [instSaving, setInstSaving] = useState(false);
   const [instModalError, setInstModalError] = useState<string | null>(null);
+
+  const editingInstallment = useMemo(
+    () =>
+      editingInstallmentId
+        ? installments.find((item) => item.id === editingInstallmentId) ?? null
+        : null,
+    [installments, editingInstallmentId],
+  );
+
+  useEffect(() => {
+    if (planDirtyRef.current) {
+      writeSessionDraft<FeePlanDraft>(planDraftKey, {
+        totalFee: totalFeeInput,
+        discount: discountInput,
+        note: noteInput,
+      });
+    }
+  }, [planDraftKey, totalFeeInput, discountInput, noteInput]);
+
+  useEffect(() => {
+    if (instModalOpen) {
+      writeSessionDraft<FeeInstallmentDraft>(instDraftKey, {
+        open: true,
+        editingInstallmentId,
+        seq: instSeqInput,
+        dueDate: instDueDateInput,
+        amount: instAmountInput,
+      });
+    } else {
+      clearSessionDraft(instDraftKey);
+    }
+  }, [
+    instDraftKey,
+    instModalOpen,
+    editingInstallmentId,
+    instSeqInput,
+    instDueDateInput,
+    instAmountInput,
+  ]);
 
   const [instToDelete, setInstToDelete] = useState<Installment | null>(null);
   const [instDeleting, setInstDeleting] = useState(false);
@@ -172,7 +255,7 @@ export function CandidateFeesSection({
       setInstallmentStatuses(loadedStatuses);
       setPayments(loadedPayments);
 
-      if (syncForm) {
+      if (syncForm && !planDirtyRef.current) {
         if (loadedPlan) {
           setTotalFeeInput(String(loadedPlan.total_fee ?? 0));
           setDiscountInput(String(loadedPlan.discount ?? 0));
@@ -287,6 +370,8 @@ export function CandidateFeesSection({
       return;
     }
 
+    planDirtyRef.current = false;
+    clearSessionDraft(planDraftKey);
     await loadFeesData(false, true);
     setPlanSaving(false);
     setPlanFeedback({
@@ -301,7 +386,7 @@ export function CandidateFeesSection({
       (max, item) => Math.max(max, Number(item.seq) || 0),
       0,
     );
-    setEditingInstallment(null);
+    setEditingInstallmentId(null);
     setInstSeqInput(String(maxSeq + 1));
     setInstDueDateInput('');
     setInstAmountInput('');
@@ -310,12 +395,18 @@ export function CandidateFeesSection({
   };
 
   const openEditInstallment = (inst: Installment) => {
-    setEditingInstallment(inst);
+    setEditingInstallmentId(inst.id);
     setInstSeqInput(String(inst.seq));
     setInstDueDateInput(inst.due_date);
     setInstAmountInput(String(inst.amount));
     setInstModalError(null);
     setInstModalOpen(true);
+  };
+
+  const closeInstallmentModal = () => {
+    setInstModalOpen(false);
+    setEditingInstallmentId(null);
+    clearSessionDraft(instDraftKey);
   };
 
   const handleSaveInstallment = async (e: React.FormEvent) => {
@@ -324,7 +415,7 @@ export function CandidateFeesSection({
     if (!client) return;
 
     const otherSeqs = installments
-      .filter((item) => item.id !== editingInstallment?.id)
+      .filter((item) => item.id !== editingInstallmentId)
       .map((item) => Number(item.seq));
 
     const check = buildInstallmentPayload(
@@ -346,7 +437,7 @@ export function CandidateFeesSection({
     setInstModalError(null);
     setInstFeedback(null);
 
-    if (editingInstallment) {
+    if (editingInstallmentId) {
       const { error: updateErr } = await client
         .from('installments')
         .update({
@@ -354,7 +445,7 @@ export function CandidateFeesSection({
           due_date: check.payload.due_date,
           amount: check.payload.amount,
         })
-        .eq('id', editingInstallment.id);
+        .eq('id', editingInstallmentId);
 
       if (updateErr) {
         setInstSaving(false);
@@ -364,7 +455,7 @@ export function CandidateFeesSection({
 
       await loadFeesData(false, false);
       setInstSaving(false);
-      setInstModalOpen(false);
+      closeInstallmentModal();
       setInstFeedback({
         type: 'success',
         message: `Installment #${check.payload.seq} updated.`,
@@ -382,7 +473,7 @@ export function CandidateFeesSection({
 
       await loadFeesData(false, false);
       setInstSaving(false);
-      setInstModalOpen(false);
+      closeInstallmentModal();
       setInstFeedback({
         type: 'success',
         message: `Installment #${check.payload.seq} added.`,
@@ -612,6 +703,7 @@ export function CandidateFeesSection({
                 required
                 value={totalFeeInput}
                 onChange={(e) => {
+                  planDirtyRef.current = true;
                   setTotalFeeInput(e.target.value);
                   if (planFeedback?.type === 'error') setPlanFeedback(null);
                 }}
@@ -634,6 +726,7 @@ export function CandidateFeesSection({
                 step="1"
                 value={discountInput}
                 onChange={(e) => {
+                  planDirtyRef.current = true;
                   setDiscountInput(e.target.value);
                   if (planFeedback?.type === 'error') setPlanFeedback(null);
                 }}
@@ -653,7 +746,10 @@ export function CandidateFeesSection({
                 id="fee-plan-note"
                 type="text"
                 value={noteInput}
-                onChange={(e) => setNoteInput(e.target.value)}
+                onChange={(e) => {
+                  planDirtyRef.current = true;
+                  setNoteInput(e.target.value);
+                }}
                 placeholder="e.g. Scholarship / early cohort concession"
                 className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
               />
@@ -1095,11 +1191,13 @@ export function CandidateFeesSection({
       {/* Add / Edit Installment Modal */}
       <Modal
         open={instModalOpen}
-        onClose={() => !instSaving && setInstModalOpen(false)}
+        onClose={() => !instSaving && closeInstallmentModal()}
         title={
           editingInstallment
             ? `Edit Installment #${editingInstallment.seq}`
-            : 'Add Installment'
+            : editingInstallmentId
+              ? 'Edit Installment'
+              : 'Add Installment'
         }
         description={`Candidate: ${candidateLabel}`}
         maxWidthClass="max-w-md"
@@ -1173,7 +1271,7 @@ export function CandidateFeesSection({
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
-              onClick={() => setInstModalOpen(false)}
+              onClick={closeInstallmentModal}
               disabled={instSaving}
               className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
             >
@@ -1186,7 +1284,7 @@ export function CandidateFeesSection({
             >
               {instSaving
                 ? 'Saving…'
-                : editingInstallment
+                : editingInstallmentId || editingInstallment
                   ? 'Save Changes'
                   : 'Add Installment'}
             </button>

@@ -19,7 +19,9 @@ import {
   buildPlacementReportRows,
   buildReportFilename,
   buildSendOpportunityFeedback,
+  buildSendOpportunityRpcParams,
   buildSessionPayload,
+  buildSetPipelineStageRpcParams,
   buildTicketCreatePayload,
   buildTicketMessagePayload,
   buildTimetableSlotPayload,
@@ -88,12 +90,22 @@ import {
   APPLICATION_PROGRESS_STEPS,
   EDUCATION_OPTION_CATEGORIES,
   EDUCATION_OPTION_CATEGORY_CONFIG,
+  EMAIL_QUEUED_CONFIRMATION,
   PIPELINE_STAGE_OPTIONS,
   didBatchStartMonthChange,
   formatCandidateApplicationStatus,
+  formatUploadError,
   generateEducationYears,
   getMostRecentUpdatedApplication,
   isClosedRejectionStage,
+  isImageFile,
+  resolveAuthStateChangeAction,
+  sanitizeStoredAdminSection,
+  sanitizeStoredCandidateSection,
+  sanitizeStoredCounsellorSection,
+  sanitizeStoredOpportunitiesTab,
+  sanitizeStoredPlacementSection,
+  sanitizeStoredSmeBatchTab,
   shouldAllowPipelineStageEmail,
   sortCandidateApplicationsNewestFirst,
 } from './domain';
@@ -2425,6 +2437,200 @@ test('batch edit diffing sends only changed fields, omits forbidden fields, lock
     assert.deepEqual(allowedModuleChange.payload, { module_id: 'mod-2' });
   }
 });
+
+test('send_opportunity and set_pipeline_stage RPC builders pass p_email accurately', () => {
+  assert.equal(EMAIL_QUEUED_CONFIRMATION, 'Saved. An email will be sent shortly.');
+
+  assert.deepEqual(
+    buildSendOpportunityRpcParams({
+      opportunityId: 'opp-1',
+      candidateIds: ['c-1', 'c-2'],
+      hours: 24,
+      emailCandidates: true,
+    }),
+    {
+      p_opportunity: 'opp-1',
+      p_candidates: ['c-1', 'c-2'],
+      p_hours: 24,
+      p_email: true,
+    },
+  );
+
+  assert.deepEqual(
+    buildSendOpportunityRpcParams({
+      opportunityId: 'opp-1',
+      candidateIds: ['c-1'],
+      hours: 48,
+      emailCandidates: false,
+    }),
+    {
+      p_opportunity: 'opp-1',
+      p_candidates: ['c-1'],
+      p_hours: 48,
+      p_email: false,
+    },
+  );
+
+  // p_email is honoured for shortlisted, rejected, no_show
+  for (const stage of ['shortlisted', 'rejected', 'no_show'] as const) {
+    assert.deepEqual(
+      buildSetPipelineStageRpcParams({
+        recipientId: 'rec-1',
+        stage,
+        note: ' Final round ',
+        emailCandidate: true,
+      }),
+      {
+        p_recipient: 'rec-1',
+        p_stage: stage,
+        p_note: 'Final round',
+        p_email: true,
+      },
+    );
+    assert.deepEqual(
+      buildSetPipelineStageRpcParams({
+        recipientId: 'rec-1',
+        stage,
+        note: '',
+        emailCandidate: false,
+      }),
+      {
+        p_recipient: 'rec-1',
+        p_stage: stage,
+        p_note: null,
+        p_email: false,
+      },
+    );
+  }
+
+  // p_email is forced to false for all other pipeline stages even if emailCandidate=true
+  for (const stage of [
+    'profile_shared',
+    'interview',
+    'on_hold',
+    'selected',
+    'offer_made',
+    'joined',
+  ] as const) {
+    assert.deepEqual(
+      buildSetPipelineStageRpcParams({
+        recipientId: 'rec-2',
+        stage,
+        note: 'Next round',
+        emailCandidate: true,
+      }),
+      {
+        p_recipient: 'rec-2',
+        p_stage: stage,
+        p_note: 'Next round',
+        p_email: false,
+      },
+    );
+  }
+});
+
+test('resolveAuthStateChangeAction ignores same-user focus/resumed events and handles sign out cleanly', () => {
+  assert.equal(
+    resolveAuthStateChangeAction('PASSWORD_RECOVERY', 'user-1', 'user-1', true),
+    'recovery',
+  );
+  assert.equal(
+    resolveAuthStateChangeAction('SIGNED_OUT', 'user-1', null, true),
+    'sign_out',
+  );
+  assert.equal(
+    resolveAuthStateChangeAction('TOKEN_REFRESHED', 'user-1', null, true),
+    'sign_out',
+  );
+
+  // Repeated events for the same user MUST be ignored regardless of profile-loaded flag
+  for (const ev of ['SIGNED_IN', 'TOKEN_REFRESHED', 'USER_UPDATED', 'INITIAL_SESSION']) {
+    assert.equal(
+      resolveAuthStateChangeAction(ev, 'user-1', 'user-1', true),
+      'ignore_same_user',
+    );
+    assert.equal(
+      resolveAuthStateChangeAction(ev, 'user-1', 'user-1', false),
+      'ignore_same_user',
+    );
+  }
+
+  // Switching to a different user or initial login (when currentUserId is null) must load profile
+  assert.equal(
+    resolveAuthStateChangeAction('SIGNED_IN', 'user-1', 'user-2', true),
+    'load_profile',
+  );
+  assert.equal(
+    resolveAuthStateChangeAction('TOKEN_REFRESHED', 'user-1', 'user-2', true),
+    'load_profile',
+  );
+  assert.equal(
+    resolveAuthStateChangeAction('SIGNED_IN', null, 'user-1', false),
+    'load_profile',
+  );
+  assert.equal(
+    resolveAuthStateChangeAction('INITIAL_SESSION', null, 'user-1', false),
+    'load_profile',
+  );
+});
+
+test('isImageFile, formatUploadError, and portal sessionStorage sanitizers handle edge cases', () => {
+  // MIME or extension (handles empty file.type on mobile browsers)
+  assert.equal(isImageFile({ name: 'photo.jpg', type: '' }), true);
+  assert.equal(isImageFile({ name: 'IMG_001.HEIC', type: '' }), true);
+  assert.equal(isImageFile({ name: 'scan.heif', type: 'application/octet-stream' }), true);
+  assert.equal(isImageFile({ name: 'receipt.webp', type: '' }), true);
+  assert.equal(isImageFile({ name: 'camera_capture', type: 'image/jpeg' }), true);
+  assert.equal(isImageFile({ name: 'resume.pdf', type: 'application/pdf' }), false);
+  assert.equal(isImageFile(null), false);
+
+  // Plain-language error translation
+  assert.equal(
+    formatUploadError(new Error('anything'), true),
+    'No internet connection. Please check your network and try again.',
+  );
+  assert.equal(
+    formatUploadError(new TypeError('Failed to fetch')),
+    'No internet connection. Please check your network and try again.',
+  );
+  assert.equal(
+    formatUploadError({ status: 413, message: 'Payload too large' }),
+    'This file is too large to upload. Maximum allowed size is 5 MB.',
+  );
+  assert.equal(
+    formatUploadError({ status: 401, message: 'JWT expired' }),
+    'Your session has expired. Please sign in again.',
+  );
+  assert.equal(
+    formatUploadError(new Error('Could not process this image. Please try another.')),
+    'Could not process this image. Please try another.',
+  );
+
+  // Navigation restoration sanitizers
+  assert.equal(sanitizeStoredCandidateSection('onboarding'), 'onboarding');
+  assert.equal(sanitizeStoredCandidateSection('fees'), 'fees');
+  assert.equal(sanitizeStoredCandidateSection('unknown_tab'), null);
+  assert.equal(sanitizeStoredCandidateSection(null), null);
+
+  assert.equal(sanitizeStoredOpportunitiesTab('open'), 'open');
+  assert.equal(sanitizeStoredOpportunitiesTab('my_applications'), 'my_applications');
+  assert.equal(sanitizeStoredOpportunitiesTab('invalid'), null);
+
+  assert.equal(sanitizeStoredAdminSection('batches'), 'batches');
+  assert.equal(sanitizeStoredAdminSection('education_lists'), 'education_lists');
+  assert.equal(sanitizeStoredAdminSection('invalid_section'), null);
+
+  assert.equal(sanitizeStoredPlacementSection('opportunities'), 'opportunities');
+  assert.equal(sanitizeStoredPlacementSection('nope'), null);
+
+  assert.equal(sanitizeStoredCounsellorSection('candidates'), 'candidates');
+  assert.equal(sanitizeStoredCounsellorSection('other'), null);
+
+  assert.equal(sanitizeStoredSmeBatchTab('sessions'), 'sessions');
+  assert.equal(sanitizeStoredSmeBatchTab('unknown'), null);
+});
+
+
 
 
 

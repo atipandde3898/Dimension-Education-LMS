@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   FileText,
+  RefreshCw,
   Search,
   Send,
   Upload,
@@ -10,15 +11,23 @@ import {
 import { supabase } from '../../lib/supabase';
 import type { CandidateProfileFull } from '../../types/database';
 import {
+  EMAIL_QUEUED_CONFIRMATION,
   OPPORTUNITY_FILES_BUCKET,
   OPPORTUNITY_VISIBILITY_HOURS,
   type OpportunityVisibilityHours,
   buildSendOpportunityFeedback,
+  buildSendOpportunityRpcParams,
   formatCandidateStatusLabel,
   formatDbError,
+  formatUploadError,
   validateAndBuildJdUpload,
   validateAndBuildOpportunityInsert,
 } from '../../utils/domain';
+import {
+  clearSessionDraft,
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { Modal } from '../ui/Modal';
 
 interface NewOpportunityModalProps {
@@ -29,6 +38,23 @@ interface NewOpportunityModalProps {
   onSent: (createdOpportunityId: string) => Promise<void>;
 }
 
+const NEW_OPP_DRAFT_KEY = 'de_draft_new_opportunity';
+
+interface NewOppDraft {
+  draftOpportunityId: string;
+  company: string;
+  jobTitle: string;
+  description: string;
+  uploadedJdPath: string | null;
+  jdFileName: string | null;
+  packageMin: string;
+  packageMax: string;
+  hours: OpportunityVisibilityHours;
+  emailCandidates: boolean;
+  selectedIds: string[];
+  pickerSearch: string;
+}
+
 export function NewOpportunityModal({
   open,
   allCandidates,
@@ -36,36 +62,96 @@ export function NewOpportunityModal({
   onClose,
   onSent,
 }: NewOpportunityModalProps) {
-  const [company, setCompany] = useState('');
-  const [jobTitle, setJobTitle] = useState('');
-  const [description, setDescription] = useState('');
+  const initialDraft = useMemo(
+    () => (open ? readSessionDraft<NewOppDraft>(NEW_OPP_DRAFT_KEY) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const [draftOpportunityId, setDraftOpportunityId] = useState<string>(
+    () => initialDraft?.draftOpportunityId || crypto.randomUUID(),
+  );
+  const [company, setCompany] = useState(() => initialDraft?.company ?? '');
+  const [jobTitle, setJobTitle] = useState(() => initialDraft?.jobTitle ?? '');
+  const [description, setDescription] = useState(
+    () => initialDraft?.description ?? '',
+  );
   const [jdFile, setJdFile] = useState<File | null>(null);
-  const [packageMin, setPackageMin] = useState('');
-  const [packageMax, setPackageMax] = useState('');
-  const [hours, setHours] = useState<OpportunityVisibilityHours>(24);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [pickerSearch, setPickerSearch] = useState('');
+  const [uploadingJd, setUploadingJd] = useState(false);
+  const [uploadedJdPath, setUploadedJdPath] = useState<string | null>(
+    () => initialDraft?.uploadedJdPath ?? null,
+  );
+  const [jdFileName, setJdFileName] = useState<string | null>(
+    () => initialDraft?.jdFileName ?? null,
+  );
+  const [jdUploadError, setJdUploadError] = useState<string | null>(null);
+  const [packageMin, setPackageMin] = useState(
+    () => initialDraft?.packageMin ?? '',
+  );
+  const [packageMax, setPackageMax] = useState(
+    () => initialDraft?.packageMax ?? '',
+  );
+  const [hours, setHours] = useState<OpportunityVisibilityHours>(
+    () => initialDraft?.hours ?? 24,
+  );
+  const [emailCandidates, setEmailCandidates] = useState(
+    () => initialDraft?.emailCandidates ?? true,
+  );
+  const [selectedIds, setSelectedIds] = useState<string[]>(
+    () => initialDraft?.selectedIds ?? initialSelectedIds,
+  );
+  const [pickerSearch, setPickerSearch] = useState(
+    () => initialDraft?.pickerSearch ?? '',
+  );
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sentResult, setSentResult] = useState<{
     opportunityId: string;
     primary: string;
     skipped: string | null;
+    emailQueued: boolean;
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef<boolean>(open);
+  const initialSelectedIdsRef = useRef<string[]>(initialSelectedIds);
+  initialSelectedIdsRef.current = initialSelectedIds;
 
   useEffect(() => {
-    if (open) {
-      setCompany('');
-      setJobTitle('');
-      setDescription('');
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (open && !wasOpen) {
+      const savedDraft = readSessionDraft<NewOppDraft>(NEW_OPP_DRAFT_KEY);
+      if (savedDraft) {
+        setDraftOpportunityId(savedDraft.draftOpportunityId);
+        setCompany(savedDraft.company);
+        setJobTitle(savedDraft.jobTitle);
+        setDescription(savedDraft.description);
+        setUploadedJdPath(savedDraft.uploadedJdPath);
+        setJdFileName(savedDraft.jdFileName);
+        setPackageMin(savedDraft.packageMin);
+        setPackageMax(savedDraft.packageMax);
+        setHours(savedDraft.hours);
+        setEmailCandidates(savedDraft.emailCandidates);
+        setSelectedIds(savedDraft.selectedIds);
+        setPickerSearch(savedDraft.pickerSearch);
+      } else {
+        setDraftOpportunityId(crypto.randomUUID());
+        setCompany('');
+        setJobTitle('');
+        setDescription('');
+        setUploadedJdPath(null);
+        setJdFileName(null);
+        setPackageMin('');
+        setPackageMax('');
+        setHours(24);
+        setEmailCandidates(true);
+        setSelectedIds(initialSelectedIdsRef.current);
+        setPickerSearch('');
+      }
       setJdFile(null);
-      setPackageMin('');
-      setPackageMax('');
-      setHours(24);
-      setSelectedIds(initialSelectedIds);
-      setPickerSearch('');
+      setUploadingJd(false);
+      setJdUploadError(null);
       setSending(false);
       setError(null);
       setSentResult(null);
@@ -73,7 +159,41 @@ export function NewOpportunityModal({
         fileInputRef.current.value = '';
       }
     }
-  }, [open, initialSelectedIds]);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || sentResult) return;
+    writeSessionDraft<NewOppDraft>(NEW_OPP_DRAFT_KEY, {
+      draftOpportunityId,
+      company,
+      jobTitle,
+      description,
+      uploadedJdPath,
+      jdFileName: jdFile?.name ?? jdFileName,
+      packageMin,
+      packageMax,
+      hours,
+      emailCandidates,
+      selectedIds,
+      pickerSearch,
+    });
+  }, [
+    open,
+    sentResult,
+    draftOpportunityId,
+    company,
+    jobTitle,
+    description,
+    uploadedJdPath,
+    jdFile,
+    jdFileName,
+    packageMin,
+    packageMax,
+    hours,
+    emailCandidates,
+    selectedIds,
+    pickerSearch,
+  ]);
 
   const candidateMap = useMemo(() => {
     const m = new Map<string, CandidateProfileFull>();
@@ -106,17 +226,61 @@ export function NewOpportunityModal({
     });
   }, [allCandidates, selectedSet, pickerSearch]);
 
+  const performJdUpload = async (file: File) => {
+    const client = supabase;
+    if (!client) return;
+
+    setJdFile(file);
+    setUploadingJd(true);
+    setUploadedJdPath(null);
+    setJdUploadError(null);
+    if (error) setError(null);
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setJdUploadError(
+          'No internet connection. Please check your network and try again.',
+        );
+        return;
+      }
+
+      const check = validateAndBuildJdUpload(draftOpportunityId, file);
+      if (!check.ok) {
+        setJdUploadError(check.error);
+        return;
+      }
+
+      const { error: uploadErr } = await client.storage
+        .from(OPPORTUNITY_FILES_BUCKET)
+        .upload(check.storagePath, file, {
+          upsert: true,
+          contentType: file.type || undefined,
+        });
+
+      if (uploadErr) {
+        setJdUploadError(formatUploadError(uploadErr));
+        return;
+      }
+
+      setJdFileName(file.name);
+      setUploadedJdPath(check.storagePath);
+    } catch (err) {
+      setJdUploadError(
+        formatUploadError(
+          err,
+          typeof navigator !== 'undefined' && navigator.onLine === false,
+        ),
+      );
+    } finally {
+      setUploadingJd(false);
+    }
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null;
+    e.target.value = '';
     if (!file) return;
-    const check = validateAndBuildJdUpload('temp-check', file);
-    if (!check.ok) {
-      setError(check.error);
-      e.target.value = '';
-      return;
-    }
-    setError(null);
-    setJdFile(file);
+    void performJdUpload(file);
   };
 
   const handleRemoveCandidate = (candidateId: string) => {
@@ -132,27 +296,23 @@ export function NewOpportunityModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const client = supabase;
-    if (!client) return;
+    if (!client || uploadingJd) return;
 
     if (selectedIds.length === 0) {
       setError('Select at least one candidate to send this opportunity to.');
       return;
     }
 
-    const opportunityId = crypto.randomUUID();
-    let uploadedJdPath: string | null = null;
-
-    if (jdFile) {
-      const jdCheck = validateAndBuildJdUpload(opportunityId, jdFile);
-      if (!jdCheck.ok) {
-        setError(jdCheck.error);
-        return;
-      }
-      uploadedJdPath = jdCheck.storagePath;
+    if (jdFile && !uploadedJdPath) {
+      setError(
+        jdUploadError ||
+          'Please wait for the JD file upload to finish or remove the failed file.',
+      );
+      return;
     }
 
     const oppCheck = validateAndBuildOpportunityInsert({
-      id: opportunityId,
+      id: draftOpportunityId,
       company,
       jobTitle,
       description,
@@ -169,71 +329,73 @@ export function NewOpportunityModal({
     setSending(true);
     setError(null);
 
-    // 1. Upload JD file first if present
-    if (jdFile && uploadedJdPath) {
-      const { error: uploadErr } = await client.storage
-        .from(OPPORTUNITY_FILES_BUCKET)
-        .upload(uploadedJdPath, jdFile, {
-          upsert: false,
-          contentType: jdFile.type || undefined,
-        });
+    try {
+      // 1. Insert into opportunities (never send created_by or cancelled)
+      const { error: insertErr } = await client
+        .from('opportunities')
+        .insert(oppCheck.payload);
 
-      if (uploadErr) {
-        setSending(false);
-        setError(formatDbError(uploadErr));
+      if (insertErr) {
+        setError(formatDbError(insertErr));
         return;
       }
-    }
 
-    // 2. Insert into opportunities (never send created_by or cancelled)
-    const { error: insertErr } = await client
-      .from('opportunities')
-      .insert(oppCheck.payload);
+      // 2. Call send_opportunity RPC
+      const rpcParams = buildSendOpportunityRpcParams({
+        opportunityId: draftOpportunityId,
+        candidateIds: selectedIds,
+        hours,
+        emailCandidates,
+      });
+      const { data: sentCountData, error: rpcErr } = await client.rpc(
+        'send_opportunity',
+        rpcParams,
+      );
 
-    if (insertErr) {
+      if (rpcErr) {
+        setError(formatDbError(rpcErr));
+        return;
+      }
+
+      const sentCount =
+        typeof sentCountData === 'number'
+          ? sentCountData
+          : Number(sentCountData ?? 0);
+      const feedback = buildSendOpportunityFeedback(
+        Number.isFinite(sentCount) ? sentCount : 0,
+        selectedIds.length,
+      );
+
+      clearSessionDraft(NEW_OPP_DRAFT_KEY);
+      setSentResult({
+        opportunityId: draftOpportunityId,
+        primary: feedback.primary,
+        skipped: feedback.skipped,
+        emailQueued: rpcParams.p_email,
+      });
+      await onSent(draftOpportunityId);
+    } catch (err) {
+      setError(
+        formatUploadError(
+          err,
+          typeof navigator !== 'undefined' && navigator.onLine === false,
+        ),
+      );
+    } finally {
       setSending(false);
-      setError(formatDbError(insertErr));
-      return;
     }
+  };
 
-    // 3. Call send_opportunity RPC
-    const { data: sentCountData, error: rpcErr } = await client.rpc(
-      'send_opportunity',
-      {
-        p_opportunity: opportunityId,
-        p_candidates: selectedIds,
-        p_hours: hours,
-      },
-    );
-
-    setSending(false);
-
-    if (rpcErr) {
-      setError(formatDbError(rpcErr));
-      return;
-    }
-
-    const sentCount =
-      typeof sentCountData === 'number'
-        ? sentCountData
-        : Number(sentCountData ?? 0);
-    const feedback = buildSendOpportunityFeedback(
-      Number.isFinite(sentCount) ? sentCount : 0,
-      selectedIds.length,
-    );
-
-    setSentResult({
-      opportunityId,
-      primary: feedback.primary,
-      skipped: feedback.skipped,
-    });
-    await onSent(opportunityId);
+  const handleCancelClose = () => {
+    if (sending || uploadingJd) return;
+    clearSessionDraft(NEW_OPP_DRAFT_KEY);
+    onClose();
   };
 
   return (
     <Modal
       open={open}
-      onClose={sending ? () => {} : onClose}
+      onClose={handleCancelClose}
       title={sentResult ? 'Opportunity Sent' : 'New Placement Opportunity'}
       description={
         sentResult
@@ -250,6 +412,11 @@ export function NewOpportunityModal({
               <p className="text-sm font-semibold text-[#0B1F3A]">
                 {sentResult.primary}
               </p>
+              {sentResult.emailQueued && (
+                <p className="text-xs text-[#1F9D6B] font-medium">
+                  {EMAIL_QUEUED_CONFIRMATION}
+                </p>
+              )}
               {sentResult.skipped && (
                 <p className="text-xs text-[#C98A0B] font-medium">
                   {sentResult.skipped}
@@ -261,7 +428,7 @@ export function NewOpportunityModal({
           <div className="flex justify-end">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleCancelClose}
               className="px-4 py-2 text-sm font-semibold text-white bg-[#0B1F3A] hover:bg-[#081629] rounded-lg transition-colors"
             >
               Done
@@ -357,27 +524,43 @@ export function NewOpportunityModal({
                 id="opp-jd-file"
                 type="file"
                 accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                disabled={sending || uploadingJd}
                 onChange={handleFileChange}
                 className="sr-only"
               />
               <label
                 htmlFor="opp-jd-file"
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#0B1F3A] bg-white border border-[#E3E9F0] rounded-lg hover:bg-[#F5F8FB] cursor-pointer transition-colors"
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border transition-colors ${
+                  sending || uploadingJd
+                    ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                    : 'text-[#0B1F3A] bg-white border-[#E3E9F0] hover:bg-[#F5F8FB] cursor-pointer'
+                }`}
               >
                 <Upload className="w-3.5 h-3.5 text-[#0FA3A3]" />
-                {jdFile ? 'Replace JD file' : 'Choose JD file'}
+                {uploadingJd
+                  ? 'Uploading…'
+                  : uploadedJdPath
+                    ? 'Replace JD file'
+                    : 'Choose JD file'}
               </label>
-              {jdFile && (
+              {(jdFile || uploadedJdPath) && !uploadingJd && (
                 <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-[#E6F6F6] border border-[#0FA3A3]/30 rounded-lg text-xs text-[#0B7C7C]">
-                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                  {uploadedJdPath ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-[#1F9D6B] shrink-0" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 shrink-0" />
+                  )}
                   <span className="truncate max-w-[220px] font-medium">
-                    {jdFile.name}
+                    {jdFile?.name ?? jdFileName ?? 'Uploaded JD file'}
                   </span>
                   <button
                     type="button"
                     aria-label="Remove JD file"
                     onClick={() => {
                       setJdFile(null);
+                      setJdFileName(null);
+                      setUploadedJdPath(null);
+                      setJdUploadError(null);
                       if (fileInputRef.current) fileInputRef.current.value = '';
                     }}
                     className="hover:text-[#0B1F3A]"
@@ -387,6 +570,41 @@ export function NewOpportunityModal({
                 </div>
               )}
             </div>
+
+            {uploadingJd && (
+              <div
+                role="status"
+                className="mt-2.5 p-2.5 bg-[#F5F8FB] border border-[#0FA3A3]/40 rounded-lg space-y-1.5"
+              >
+                <div className="flex items-center gap-2 text-xs font-medium text-[#0B1F3A]">
+                  <span className="w-3.5 h-3.5 border-2 border-[#0FA3A3]/30 border-t-[#0FA3A3] rounded-full animate-spin shrink-0" />
+                  <span>Uploading job description file…</span>
+                </div>
+                <div className="h-1.5 w-full bg-[#E6F6F6] rounded-full overflow-hidden">
+                  <div className="h-full w-2/3 bg-[#0FA3A3] rounded-full animate-pulse" />
+                </div>
+              </div>
+            )}
+
+            {jdUploadError && (
+              <div
+                role="alert"
+                className="mt-2.5 p-3 bg-[#FBEAE9] border border-[#F4C5C2] rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#C2413B]"
+              >
+                <span>{jdUploadError}</span>
+                {jdFile && (
+                  <button
+                    type="button"
+                    disabled={uploadingJd}
+                    onClick={() => void performJdUpload(jdFile)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium bg-white border border-[#F4C5C2] rounded-md hover:bg-[#FBEAE9] shrink-0 self-start sm:self-center"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Retry upload
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Package Range & Visibility Window */}
@@ -544,22 +762,44 @@ export function NewOpportunityModal({
             </div>
           </div>
 
+          <label className="flex items-start gap-2.5 p-3.5 bg-[#F5F8FB] border border-[#E3E9F0] rounded-xl cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={emailCandidates}
+              disabled={sending}
+              onChange={(e) => setEmailCandidates(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#0FA3A3] focus:ring-[#0FA3A3]"
+            />
+            <span className="space-y-0.5">
+              <span className="block text-xs font-semibold text-[#0B1F3A]">
+                Email the candidates about this opportunity
+              </span>
+              <span className="block text-[11px] text-[#5B6B7F]">
+                They will receive the company, role and deadline. The email goes out within about 5 minutes.
+              </span>
+            </span>
+          </label>
+
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
-              onClick={onClose}
-              disabled={sending}
+              onClick={handleCancelClose}
+              disabled={sending || uploadingJd}
               className="px-4 py-2 text-sm font-medium text-[#0B1F3A] bg-white border border-[#E3E9F0] rounded-lg hover:bg-[#F5F8FB] disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={sending || selectedIds.length === 0}
+              disabled={sending || uploadingJd || selectedIds.length === 0}
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-[#0B1F3A] hover:bg-[#081629] rounded-lg transition-colors disabled:opacity-50"
             >
               <Send className="w-3.5 h-3.5 text-[#0FA3A3]" />
-              {sending ? 'Sending…' : `Send (${selectedIds.length})`}
+              {sending
+                ? 'Sending…'
+                : uploadingJd
+                  ? 'Uploading JD…'
+                  : `Send (${selectedIds.length})`}
             </button>
           </div>
         </form>
