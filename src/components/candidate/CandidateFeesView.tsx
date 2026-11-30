@@ -928,7 +928,8 @@ export function CandidateFeesView({
               htmlFor="payment-reference-input"
               className="block text-sm font-medium text-slate-700 mb-1"
             >
-              Reference (UTR or transaction ID)
+              Transaction ID / Reference (UTR){' '}
+              <span className="text-red-600 font-normal">* (required)</span>
             </label>
             <input
               id="payment-reference-input"

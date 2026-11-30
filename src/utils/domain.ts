@@ -8,6 +8,7 @@ import type {
   CandidateEducation,
   CandidateFeesSummary,
   CandidateOpportunity,
+  CandidateOpportunityHistoryItem,
   CandidateOverview,
   CandidateProfileFull,
   CandidateStatusValue,
@@ -25,6 +26,8 @@ import type {
   OpportunityPipelineStage,
   OpportunityResponse,
   OpportunityResponseState,
+  Payment,
+  PaymentFinanceEmailStatus,
   PendingDocumentWithCandidate,
   PendingPaymentWithCandidate,
   PlacementHandover,
@@ -2597,7 +2600,7 @@ export function formatTicketDateTime(isoStr: string | null | undefined): string 
   const formatter = new Intl.DateTimeFormat('en-IN', {
     timeZone: 'Asia/Kolkata',
     day: '2-digit',
-    month: 'short',
+    month: '2-digit',
     year: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
@@ -2608,8 +2611,23 @@ export function formatTicketDateTime(isoStr: string | null | undefined): string 
   for (const part of parts) {
     partMap[part.type] = part.value;
   }
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
   const day = partMap.day ?? '01';
-  const month = partMap.month ?? 'Jan';
+  const monthIdx = Number(partMap.month ?? '1') - 1;
+  const month = months[monthIdx] ?? 'Jan';
   const year = partMap.year ?? '2026';
   const hour = partMap.hour ?? '12';
   const minute = partMap.minute ?? '00';
@@ -4133,6 +4151,204 @@ export function getMostRecentUpdatedApplication(
   };
 }
 
+export type CandidateHistoryFilterChip =
+  | 'all'
+  | 'interested'
+  | 'not_interested'
+  | 'missed_closed'
+  | 'open';
+
+export interface CandidateHistorySummary {
+  total: number;
+  interested: number;
+  notInterested: number;
+  missed: number;
+  cancelled: number;
+  missedOrClosed: number;
+  open: number;
+}
+
+export function computeCandidateHistorySummary(
+  rows: ReadonlyArray<Pick<CandidateOpportunityHistoryItem, 'status'>>,
+): CandidateHistorySummary {
+  let interested = 0;
+  let notInterested = 0;
+  let missed = 0;
+  let cancelled = 0;
+  let open = 0;
+
+  for (const row of rows) {
+    if (row.status === 'interested') {
+      interested += 1;
+    } else if (row.status === 'not_interested') {
+      notInterested += 1;
+    } else if (row.status === 'missed') {
+      missed += 1;
+    } else if (row.status === 'cancelled') {
+      cancelled += 1;
+    } else if (row.status === 'open') {
+      open += 1;
+    }
+  }
+
+  return {
+    total: rows.length,
+    interested,
+    notInterested,
+    missed,
+    cancelled,
+    missedOrClosed: missed + cancelled,
+    open,
+  };
+}
+
+export function sortCandidateHistoryNewestFirst<
+  TRow extends Pick<CandidateOpportunityHistoryItem, 'sent_at' | 'recipient_id'>,
+>(rows: ReadonlyArray<TRow>): TRow[] {
+  return [...rows].sort((a, b) => {
+    const tA = new Date(a.sent_at).getTime();
+    const tB = new Date(b.sent_at).getTime();
+    const safeA = Number.isNaN(tA) ? 0 : tA;
+    const safeB = Number.isNaN(tB) ? 0 : tB;
+    if (safeB !== safeA) return safeB - safeA;
+    return String(a.recipient_id).localeCompare(String(b.recipient_id));
+  });
+}
+
+export function filterAndSearchCandidateHistory<
+  TRow extends Pick<
+    CandidateOpportunityHistoryItem,
+    'status' | 'company' | 'job_title' | 'sent_at' | 'recipient_id'
+  >,
+>(
+  rows: ReadonlyArray<TRow>,
+  filter: CandidateHistoryFilterChip,
+  searchQuery: string,
+): TRow[] {
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = rows.filter((row) => {
+    if (filter === 'interested' && row.status !== 'interested') return false;
+    if (filter === 'not_interested' && row.status !== 'not_interested') {
+      return false;
+    }
+    if (
+      filter === 'missed_closed' &&
+      row.status !== 'missed' &&
+      row.status !== 'cancelled'
+    ) {
+      return false;
+    }
+    if (filter === 'open' && row.status !== 'open') return false;
+
+    if (!q) return true;
+    return (
+      (row.company ?? '').toLowerCase().includes(q) ||
+      (row.job_title ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  return sortCandidateHistoryNewestFirst(filtered);
+}
+
+export function formatHistoryOpenStatusBadge(
+  expiresAtIso: string | null | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!expiresAtIso) return 'Open';
+  const targetMs = new Date(expiresAtIso).getTime();
+  if (Number.isNaN(targetMs)) return 'Open';
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return 'Open';
+
+  const totalMinutes = Math.max(1, Math.ceil(diffMs / 60000));
+  if (totalMinutes < 60) {
+    return `Open. Closes in ${totalMinutes} min`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours < 24) {
+    return mins > 0
+      ? `Open. Closes in ${hours} h ${mins} min`
+      : `Open. Closes in ${hours} h`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0
+    ? `Open. Closes in ${days} d ${remHours} h`
+    : `Open. Closes in ${days} d`;
+}
+
+export function getMostRecentUpdatedHistoryApplication(
+  rows: ReadonlyArray<CandidateOpportunityHistoryItem>,
+): {
+  item: CandidateOpportunityHistoryItem;
+  status: CandidateApplicationStatusInfo;
+  summaryText: string;
+} | null {
+  const withUpdates = rows.filter(
+    (r) => r.status === 'interested' && Boolean(r.pipeline_stage),
+  );
+  if (withUpdates.length === 0) return null;
+
+  const sorted = [...withUpdates].sort((a, b) => {
+    const tA = new Date(a.stage_updated_at || a.responded_at || a.sent_at).getTime();
+    const tB = new Date(b.stage_updated_at || b.responded_at || b.sent_at).getTime();
+    const safeA = Number.isNaN(tA) ? 0 : tA;
+    const safeB = Number.isNaN(tB) ? 0 : tB;
+    if (safeB !== safeA) return safeB - safeA;
+    return String(a.recipient_id).localeCompare(String(b.recipient_id));
+  });
+
+  const latest = sorted[0];
+  const status = formatCandidateApplicationStatus(latest.pipeline_stage);
+  return {
+    item: latest,
+    status,
+    summaryText: `${latest.company}: ${status.label}`,
+  };
+}
+
+export function formatTimestampDateIst(
+  isoStr: string | null | undefined,
+): string {
+  if (!isoStr) return '—';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoStr.trim())) {
+    return formatDate(isoStr.trim());
+  }
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return formatDate(isoStr);
+  const formatter = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+  const parts = formatter.formatToParts(d);
+  const partMap: Record<string, string> = {};
+  for (const part of parts) {
+    partMap[part.type] = part.value;
+  }
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  const day = partMap.day ?? '01';
+  const monthIdx = Number(partMap.month ?? '1') - 1;
+  const month = months[monthIdx] ?? 'Jan';
+  const year = partMap.year ?? '2026';
+  return `${day}-${month}-${year}`;
+}
+
 export type AuthStateChangeAction =
   | 'sign_out'
   | 'recovery'
@@ -4278,9 +4494,12 @@ export function sanitizeStoredCandidateSection(
 
 export function sanitizeStoredOpportunitiesTab(
   raw: string | null | undefined,
-): 'open' | 'my_applications' | null {
-  if (raw === 'open' || raw === 'my_applications') {
-    return raw;
+): 'open' | 'history' | null {
+  if (raw === 'open') {
+    return 'open';
+  }
+  if (raw === 'history' || raw === 'my_applications') {
+    return 'history';
   }
   return null;
 }
@@ -4349,4 +4568,188 @@ export function sanitizeStoredSmeBatchTab(
   return (SME_BATCH_TAB_VALUES as readonly string[]).includes(trimmed)
     ? trimmed
     : null;
+}
+
+export function isPlacementMemberLoginManaged(
+  member: Pick<{ profile_id?: string | null }, 'profile_id'> | null | undefined,
+): boolean {
+  return Boolean(member?.profile_id);
+}
+
+export function hasPlacementMemberWithEmail(
+  members: Array<Pick<{ id?: string; email: string | null | undefined }, 'id' | 'email'>>,
+  email: string,
+  excludeMemberId?: string | null,
+): boolean {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  return members.some((m) => {
+    if (excludeMemberId && m.id === excludeMemberId) return false;
+    return (m.email ?? '').trim().toLowerCase() === normalized;
+  });
+}
+
+export function validateNewPlacementMemberInput(
+  input: { fullName: string; email: string },
+  existingMembers: Array<Pick<{ id?: string; email: string | null | undefined }, 'id' | 'email'>>,
+):
+  | { ok: true; fullName: string; email: string }
+  | { ok: false; error: string } {
+  const trimmedName = input.fullName.trim();
+  const trimmedEmail = input.email.trim().toLowerCase();
+
+  if (!trimmedName) {
+    return { ok: false, error: 'Full name is required.' };
+  }
+  if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+    return { ok: false, error: 'Please enter a valid email address.' };
+  }
+  if (hasPlacementMemberWithEmail(existingMembers, trimmedEmail)) {
+    return { ok: false, error: 'This person is already on the list.' };
+  }
+
+  return { ok: true, fullName: trimmedName, email: trimmedEmail };
+}
+
+export const MAX_FINANCE_EMAIL_NOTE_LENGTH = 500;
+
+export type AdminPaymentsTab = 'pending' | 'confirmed';
+
+export function sanitizeStoredAdminPaymentsTab(
+  raw: string | null | undefined,
+): AdminPaymentsTab | null {
+  if (raw === 'pending' || raw === 'confirmed') return raw;
+  return null;
+}
+
+export interface PaymentFinanceEmailBadgeInfo {
+  tone: 'green' | 'blue' | 'red';
+  label: string;
+}
+
+export function formatPaymentFinanceEmailBadge(
+  status: PaymentFinanceEmailStatus | null | undefined,
+): PaymentFinanceEmailBadgeInfo | null {
+  if (!status) return null;
+  if (status.waiting) {
+    return {
+      tone: 'blue',
+      label: 'Waiting to be sent (within about 5 minutes)',
+    };
+  }
+  if (status.last_sent_at) {
+    return {
+      tone: 'green',
+      label: `Emailed to finance on ${formatTimestampDateIst(status.last_sent_at)}`,
+    };
+  }
+  if (!status.last_sent_at && !status.waiting && status.last_error) {
+    return {
+      tone: 'red',
+      label: `Failed: ${status.last_error}`,
+    };
+  }
+  return null;
+}
+
+export function hasPaymentBeenEmailedToFinance(
+  status: PaymentFinanceEmailStatus | null | undefined,
+): boolean {
+  return Boolean(status?.last_sent_at);
+}
+
+export function isFinanceEmailSendDisabled(
+  status: PaymentFinanceEmailStatus | null | undefined,
+): boolean {
+  return Boolean(status?.waiting);
+}
+
+export function validateFinanceEmailNote(
+  rawNote: string | null | undefined,
+): { ok: true; note: string | null } | { ok: false; error: string } {
+  const trimmed = (rawNote ?? '').trim();
+  if (trimmed.length > MAX_FINANCE_EMAIL_NOTE_LENGTH) {
+    return {
+      ok: false,
+      error: `Note cannot exceed ${MAX_FINANCE_EMAIL_NOTE_LENGTH} characters.`,
+    };
+  }
+  return { ok: true, note: trimmed || null };
+}
+
+export function buildRequestFinanceEmailRpcParams(
+  paymentId: string,
+  rawNote: string | null | undefined,
+):
+  | { ok: true; params: { p_payment: string; p_note: string | null } }
+  | { ok: false; error: string } {
+  const trimmedId = (paymentId ?? '').trim();
+  if (!trimmedId) {
+    return { ok: false, error: 'Payment identifier is missing.' };
+  }
+  const noteCheck = validateFinanceEmailNote(rawNote);
+  if (!noteCheck.ok) return noteCheck;
+  return {
+    ok: true,
+    params: {
+      p_payment: trimmedId,
+      p_note: noteCheck.note,
+    },
+  };
+}
+
+export function sortConfirmedPaymentsNewestFirst<
+  TPayment extends Pick<Payment, 'confirmed_at' | 'created_at' | 'paid_on' | 'id'>,
+>(payments: ReadonlyArray<TPayment>): TPayment[] {
+  return [...payments].sort((a, b) => {
+    const tA = new Date(a.confirmed_at || a.created_at || a.paid_on || 0).getTime();
+    const tB = new Date(b.confirmed_at || b.created_at || b.paid_on || 0).getTime();
+    const safeA = Number.isNaN(tA) ? 0 : tA;
+    const safeB = Number.isNaN(tB) ? 0 : tB;
+    if (safeB !== safeA) return safeB - safeA;
+
+    const pA = (a.paid_on ?? '').localeCompare(b.paid_on ?? '');
+    if (pA !== 0) return -pA;
+
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+export interface FinanceEmailPreviewModel {
+  candidateDisplay: string;
+  amountFormatted: string;
+  paidDateFormatted: string;
+  transactionIdDisplay: string;
+  hasTransactionId: boolean;
+  proofStatusText: 'Proof file: attached' | 'No proof file';
+}
+
+export function buildFinanceEmailPreviewModel(input: {
+  candidateName?: string | null;
+  candidateCode?: string | null;
+  amount: number;
+  paidOn: string;
+  reference?: string | null;
+  proofPath?: string | null;
+}): FinanceEmailPreviewModel {
+  const name = (input.candidateName ?? '').trim();
+  const code = (input.candidateCode ?? '').trim();
+  const candidateDisplay =
+    name && code
+      ? `${name} (${code})`
+      : name || code || 'Candidate';
+
+  const trimmedRef = (input.reference ?? '').trim();
+  const hasTransactionId = Boolean(trimmedRef);
+
+  return {
+    candidateDisplay,
+    amountFormatted: formatInr(input.amount),
+    paidDateFormatted: formatDate(input.paidOn),
+    transactionIdDisplay: hasTransactionId ? trimmedRef : 'Not provided',
+    hasTransactionId,
+    proofStatusText: (input.proofPath ?? '').trim()
+      ? 'Proof file: attached'
+      : 'No proof file',
+  };
 }

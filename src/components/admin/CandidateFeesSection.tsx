@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Eye,
+  Mail,
   Pencil,
   Plus,
   Trash2,
@@ -15,6 +17,7 @@ import type {
   Installment,
   InstallmentStatus,
   Payment,
+  PaymentFinanceEmailStatus,
 } from '../../types/database';
 import {
   buildAdminPaymentDecisionPayload,
@@ -24,7 +27,10 @@ import {
   formatDate,
   formatDbError,
   formatInr,
+  formatTimestampDateIst,
   hasCandidateFeePlan,
+  hasPaymentBeenEmailedToFinance,
+  isFinanceEmailSendDisabled,
 } from '../../utils/domain';
 import {
   clearSessionDraft,
@@ -33,14 +39,21 @@ import {
 } from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { DocumentPreviewModal } from '../ui/DocumentWidgets';
-import { InstallmentStateBadge, PaymentStatusBadge } from '../ui/FeeWidgets';
+import {
+  InstallmentStateBadge,
+  PaymentFinanceEmailBadge,
+  PaymentStatusBadge,
+} from '../ui/FeeWidgets';
 import { Modal } from '../ui/Modal';
 import { EmptyState, ErrorState, TableSkeleton } from '../ui/States';
+import { EmailFinanceModal, type EmailFinanceTarget } from './EmailFinanceModal';
 
 interface CandidateFeesSectionProps {
   candidateId: string;
   adminUserId: string;
   candidateLabel: string;
+  candidateName?: string | null;
+  candidateCode?: string | null;
   onFeesUpdated?: () => void;
 }
 
@@ -62,6 +75,8 @@ export function CandidateFeesSection({
   candidateId,
   adminUserId,
   candidateLabel,
+  candidateName,
+  candidateCode,
   onFeesUpdated,
 }: CandidateFeesSectionProps) {
   const planDraftKey = `de_draft_fee_plan_${candidateId}`;
@@ -76,6 +91,9 @@ export function CandidateFeesSection({
     InstallmentStatus[]
   >([]);
   const [payments, setPayments] = useState<Payment[]>([]);
+  const [financeEmailByPaymentId, setFinanceEmailByPaymentId] = useState<
+    Record<string, PaymentFinanceEmailStatus>
+  >({});
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -181,6 +199,54 @@ export function CandidateFeesSection({
   const [previewProofPayment, setPreviewProofPayment] =
     useState<Payment | null>(null);
 
+  // Finance email dialog + toast state
+  const [financeToast, setFinanceToast] = useState<{
+    message: string;
+    emailTarget?: EmailFinanceTarget | null;
+  } | null>(null);
+  const [resendConfirmTarget, setResendConfirmTarget] = useState<{
+    target: EmailFinanceTarget;
+    lastSentAt: string | null;
+  } | null>(null);
+  const [emailModalState, setEmailModalState] = useState<{
+    target: EmailFinanceTarget;
+    isResend: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!financeToast) return;
+    const id = window.setTimeout(() => {
+      setFinanceToast(null);
+    }, 8000);
+    return () => window.clearTimeout(id);
+  }, [financeToast]);
+
+  const toEmailFinanceTarget = useCallback(
+    (pay: Payment): EmailFinanceTarget => {
+      let resolvedName = candidateName ?? null;
+      let resolvedCode = candidateCode ?? null;
+      if (!resolvedName && !resolvedCode && candidateLabel) {
+        const match = /^(.*?)\s*\(([^)]+)\)\s*$/.exec(candidateLabel);
+        if (match) {
+          resolvedName = match[1].trim();
+          resolvedCode = match[2].trim();
+        } else {
+          resolvedName = candidateLabel;
+        }
+      }
+      return {
+        paymentId: pay.id,
+        candidateName: resolvedName,
+        candidateCode: resolvedCode,
+        amount: Number(pay.amount),
+        paidOn: pay.paid_on,
+        reference: pay.reference,
+        proofPath: pay.proof_path,
+      };
+    },
+    [candidateName, candidateCode, candidateLabel],
+  );
+
   const loadFeesData = useCallback(
     async (showSkeleton = true, syncForm = true) => {
       const client = supabase;
@@ -254,6 +320,29 @@ export function CandidateFeesSection({
       setInstallments(loadedInstallments);
       setInstallmentStatuses(loadedStatuses);
       setPayments(loadedPayments);
+
+      const confirmedIds = loadedPayments
+        .filter((p) => p.status === 'confirmed')
+        .map((p) => p.id);
+
+      if (confirmedIds.length > 0) {
+        const { data: emailData } = await client
+          .from('v_payment_finance_email')
+          .select(
+            'payment_id, last_requested_at, last_sent_at, waiting, last_error',
+          )
+          .in('payment_id', confirmedIds);
+
+        if (emailData) {
+          const nextMap: Record<string, PaymentFinanceEmailStatus> = {};
+          for (const row of emailData as PaymentFinanceEmailStatus[]) {
+            nextMap[row.payment_id] = row;
+          }
+          setFinanceEmailByPaymentId(nextMap);
+        }
+      } else {
+        setFinanceEmailByPaymentId({});
+      }
 
       if (syncForm && !planDirtyRef.current) {
         if (loadedPlan) {
@@ -540,11 +629,31 @@ export function CandidateFeesSection({
 
     await loadFeesData(false, false);
     setConfirmingPaymentId(null);
+    const confirmMsg = `Payment of ${formatInr(payment.amount)} confirmed.`;
     setPaymentFeedback({
       type: 'success',
-      message: `Payment of ${formatInr(payment.amount)} confirmed.`,
+      message: confirmMsg,
+    });
+    setFinanceToast({
+      message: confirmMsg,
+      emailTarget: toEmailFinanceTarget(payment),
     });
     onFeesUpdated?.();
+  };
+
+  const openEmailFinanceFlow = (
+    pay: Payment,
+    emailStatus: PaymentFinanceEmailStatus | undefined,
+  ) => {
+    const target = toEmailFinanceTarget(pay);
+    if (hasPaymentBeenEmailedToFinance(emailStatus)) {
+      setResendConfirmTarget({
+        target,
+        lastSentAt: emailStatus?.last_sent_at ?? null,
+      });
+    } else {
+      setEmailModalState({ target, isResend: false });
+    }
   };
 
   const handleConfirmRejectPayment = async () => {
@@ -1036,6 +1145,13 @@ export function CandidateFeesSection({
                       ? seqByInstallmentId.get(pay.installment_id)
                       : undefined;
                     const isConfirming = confirmingPaymentId === pay.id;
+                    const emailStatus =
+                      pay.status === 'confirmed'
+                        ? financeEmailByPaymentId[pay.id]
+                        : undefined;
+                    const alreadyEmailed =
+                      hasPaymentBeenEmailedToFinance(emailStatus);
+                    const sendDisabled = isFinanceEmailSendDisabled(emailStatus);
 
                     return (
                       <tr
@@ -1064,8 +1180,13 @@ export function CandidateFeesSection({
                             <span className="text-slate-400">Unlinked</span>
                           )}
                         </td>
-                        <td className="px-4 py-3 whitespace-nowrap">
-                          <PaymentStatusBadge status={pay.status} />
+                        <td className="px-4 py-3">
+                          <div className="flex flex-col items-start gap-1.5">
+                            <PaymentStatusBadge status={pay.status} />
+                            {pay.status === 'confirmed' && (
+                              <PaymentFinanceEmailBadge status={emailStatus} />
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-2">
@@ -1078,6 +1199,22 @@ export function CandidateFeesSection({
                               >
                                 <Eye className="w-3.5 h-3.5" />
                                 View proof
+                              </button>
+                            )}
+
+                            {pay.status === 'confirmed' && (
+                              <button
+                                type="button"
+                                disabled={sendDisabled}
+                                onClick={() =>
+                                  openEmailFinanceFlow(pay, emailStatus)
+                                }
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-45"
+                              >
+                                <Mail className="w-3.5 h-3.5" />
+                                {alreadyEmailed
+                                  ? 'Send again'
+                                  : 'Email finance team'}
                               </button>
                             )}
 
@@ -1121,6 +1258,13 @@ export function CandidateFeesSection({
                   ? seqByInstallmentId.get(pay.installment_id)
                   : undefined;
                 const isConfirming = confirmingPaymentId === pay.id;
+                const emailStatus =
+                  pay.status === 'confirmed'
+                    ? financeEmailByPaymentId[pay.id]
+                    : undefined;
+                const alreadyEmailed =
+                  hasPaymentBeenEmailedToFinance(emailStatus);
+                const sendDisabled = isFinanceEmailSendDisabled(emailStatus);
 
                 return (
                   <div key={pay.id} className="p-4 space-y-3">
@@ -1146,6 +1290,12 @@ export function CandidateFeesSection({
                       </span>
                     </p>
 
+                    {pay.status === 'confirmed' && emailStatus && (
+                      <div>
+                        <PaymentFinanceEmailBadge status={emailStatus} />
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       {pay.proof_path && (
                         <button
@@ -1155,6 +1305,17 @@ export function CandidateFeesSection({
                         >
                           <Eye className="w-3.5 h-3.5" />
                           View proof
+                        </button>
+                      )}
+                      {pay.status === 'confirmed' && (
+                        <button
+                          type="button"
+                          disabled={sendDisabled}
+                          onClick={() => openEmailFinanceFlow(pay, emailStatus)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-45 whitespace-nowrap"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          {alreadyEmailed ? 'Send again' : 'Email finance team'}
                         </button>
                       )}
                       {pay.status === 'pending' && (
@@ -1344,6 +1505,77 @@ export function CandidateFeesSection({
         }`}
         onClose={() => setPreviewProofPayment(null)}
       />
+
+      {/* Resend Finance Email Confirmation */}
+      <ConfirmDialog
+        open={Boolean(resendConfirmTarget)}
+        onClose={() => setResendConfirmTarget(null)}
+        onConfirm={() => {
+          if (!resendConfirmTarget) return;
+          const nextTarget = resendConfirmTarget.target;
+          setResendConfirmTarget(null);
+          setEmailModalState({ target: nextTarget, isResend: true });
+        }}
+        title="Send finance email again?"
+        message={
+          resendConfirmTarget
+            ? `This payment (${formatInr(resendConfirmTarget.target.amount)}) was already emailed to the finance team${
+                resendConfirmTarget.lastSentAt
+                  ? ` on ${formatTimestampDateIst(resendConfirmTarget.lastSentAt)}`
+                  : ''
+              }. Do you want to send it again?`
+            : ''
+        }
+        confirmLabel="Continue"
+      />
+
+      {/* Email Finance Team Modal */}
+      <EmailFinanceModal
+        target={emailModalState?.target ?? null}
+        isResend={emailModalState?.isResend ?? false}
+        onClose={() => setEmailModalState(null)}
+        onQueued={async (message) => {
+          setPaymentFeedback({ type: 'success', message });
+          setFinanceToast({ message, emailTarget: null });
+          await loadFeesData(false, false);
+        }}
+      />
+
+      {/* Bottom-right Toast Notification */}
+      {financeToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 max-w-md p-4 bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl shadow-lg flex flex-wrap items-center gap-3"
+        >
+          <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0" />
+          <p className="text-xs font-semibold leading-snug flex-1 min-w-[180px]">
+            {financeToast.message}
+          </p>
+          {financeToast.emailTarget && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = financeToast.emailTarget!;
+                setFinanceToast(null);
+                setEmailModalState({ target, isResend: false });
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              Email finance team
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setFinanceToast(null)}
+            aria-label="Close notification"
+            className="p-1 opacity-75 hover:opacity-100 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </section>
   );
 }

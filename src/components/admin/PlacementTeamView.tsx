@@ -2,7 +2,13 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, RefreshCw, Search } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type { PlacementMember, SortDirection } from '../../types/database';
-import { filterAndSortRows, formatDbError } from '../../utils/domain';
+import {
+  filterAndSortRows,
+  formatDbError,
+  hasPlacementMemberWithEmail,
+  isPlacementMemberLoginManaged,
+  validateNewPlacementMemberInput,
+} from '../../utils/domain';
 import {
   clearSessionDraft,
   readSessionDraft,
@@ -18,7 +24,7 @@ import {
 } from '../ui/States';
 
 type StatusFilter = 'all' | 'active' | 'inactive';
-type SortField = 'full_name' | 'email' | 'active';
+type SortField = 'full_name' | 'email' | 'login' | 'active';
 
 const PLACEMENT_MEMBER_DRAFT_KEY = 'de_draft_placement_team_modal';
 
@@ -90,7 +96,7 @@ export function PlacementTeamView() {
 
     const { data, error: queryErr } = await client
       .from('placement_members')
-      .select('id, full_name, email, active');
+      .select('id, full_name, email, active, profile_id');
 
     if (queryErr) {
       setError(formatDbError(queryErr));
@@ -118,10 +124,16 @@ export function PlacementTeamView() {
     return filterAndSortRows(
       filteredByStatus,
       searchQuery,
-      (m) => [m.full_name, m.email, m.active ? 'active' : 'inactive'],
+      (m) => [
+        m.full_name,
+        m.email,
+        isPlacementMemberLoginManaged(m) ? 'has login' : 'no login',
+        m.active ? 'active' : 'inactive',
+      ],
       (m) => {
         if (sort.field === 'full_name') return m.full_name ?? '';
         if (sort.field === 'email') return m.email ?? '';
+        if (sort.field === 'login') return isPlacementMemberLoginManaged(m);
         return m.active;
       },
       sort.dir,
@@ -145,6 +157,7 @@ export function PlacementTeamView() {
   };
 
   const openEditModal = (member: PlacementMember) => {
+    if (isPlacementMemberLoginManaged(member)) return;
     setFormError(null);
     setEditingMemberId(member.id);
     setFullName(member.full_name ?? '');
@@ -161,19 +174,25 @@ export function PlacementTeamView() {
     const trimmedName = fullName.trim();
     const trimmedEmail = email.trim().toLowerCase();
 
-    if (!trimmedName) {
-      setFormError('Full name is required.');
-      return;
-    }
-    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setFormError('Please enter a valid email address.');
-      return;
-    }
-
-    setSaving(true);
-    setFormError(null);
-
     if (editingMemberId) {
+      const target = members.find((m) => m.id === editingMemberId);
+      if (target && isPlacementMemberLoginManaged(target)) {
+        setFormError('Managed in Staff. Change the role or details there.');
+        return;
+      }
+
+      if (!trimmedName) {
+        setFormError('Full name is required.');
+        return;
+      }
+      if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+        setFormError('Please enter a valid email address.');
+        return;
+      }
+
+      setSaving(true);
+      setFormError(null);
+
       const { error: updateErr } = await client
         .from('placement_members')
         .update({
@@ -189,11 +208,45 @@ export function PlacementTeamView() {
         return;
       }
     } else {
+      const validation = validateNewPlacementMemberInput(
+        { fullName, email },
+        members,
+      );
+      if (!validation.ok) {
+        setFormError(validation.error);
+        return;
+      }
+
+      setSaving(true);
+      setFormError(null);
+
+      // Re-check latest rows in DB before inserting so case-insensitive duplicates are blocked
+      const { data: latestRows, error: checkErr } = await client
+        .from('placement_members')
+        .select('id, email');
+
+      if (checkErr) {
+        setFormError(formatDbError(checkErr));
+        setSaving(false);
+        return;
+      }
+
+      if (
+        hasPlacementMemberWithEmail(
+          (latestRows as Array<{ id: string; email: string }>) ?? [],
+          validation.email,
+        )
+      ) {
+        setFormError('This person is already on the list.');
+        setSaving(false);
+        return;
+      }
+
       const { error: insertErr } = await client
         .from('placement_members')
         .insert({
-          full_name: trimmedName,
-          email: trimmedEmail,
+          full_name: validation.fullName,
+          email: validation.email,
           active: true,
         });
 
@@ -214,6 +267,10 @@ export function PlacementTeamView() {
   const handleConfirmDeactivate = async () => {
     const client = supabase;
     if (!client || !deactivateTarget) return;
+    if (isPlacementMemberLoginManaged(deactivateTarget)) {
+      setDeactivateTarget(null);
+      return;
+    }
 
     setDeactivating(true);
     setActionError(null);
@@ -235,7 +292,7 @@ export function PlacementTeamView() {
 
   const handleActivate = async (member: PlacementMember) => {
     const client = supabase;
-    if (!client) return;
+    if (!client || isPlacementMemberLoginManaged(member)) return;
 
     setActionError(null);
     const { error: err } = await client
@@ -253,6 +310,10 @@ export function PlacementTeamView() {
   const handleConfirmDelete = async () => {
     const client = supabase;
     if (!client || !deleteTarget) return;
+    if (isPlacementMemberLoginManaged(deleteTarget)) {
+      setDeleteTarget(null);
+      return;
+    }
 
     setDeleting(true);
     setActionError(null);
@@ -357,7 +418,7 @@ export function PlacementTeamView() {
       )}
 
       {loading ? (
-        <TableSkeleton rows={5} columns={4} />
+        <TableSkeleton rows={5} columns={5} />
       ) : error ? (
         <ErrorState
           title="Could not load placement team members"
@@ -402,6 +463,13 @@ export function PlacementTeamView() {
                     onSort={handleSort}
                   />
                   <SortableHeader
+                    label="Login"
+                    field="login"
+                    activeField={sort.field}
+                    direction={sort.dir}
+                    onSort={handleSort}
+                  />
+                  <SortableHeader
                     label="Status"
                     field="active"
                     activeField={sort.field}
@@ -414,67 +482,87 @@ export function PlacementTeamView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {visibleMembers.map((member) => (
-                  <tr
-                    key={member.id}
-                    className="hover:bg-slate-50/70 transition-colors"
-                  >
-                    <td className="px-4 py-3 font-medium text-slate-900">
-                      {member.full_name || '—'}
-                    </td>
-                    <td className="px-4 py-3 text-slate-600">
-                      {member.email || '—'}
-                    </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`text-xs font-medium ${
-                          member.active ? 'text-emerald-700' : 'text-slate-500'
-                        }`}
-                      >
-                        {member.active ? 'Active' : 'Inactive'}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center justify-end gap-3">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(member)}
-                          aria-label={`Edit placement member ${member.full_name}`}
-                          className="text-xs font-medium text-blue-700 hover:text-blue-900 whitespace-nowrap"
-                        >
-                          Edit
-                        </button>
-                        {member.active ? (
-                          <button
-                            type="button"
-                            onClick={() => setDeactivateTarget(member)}
-                            aria-label={`Deactivate placement member ${member.full_name}`}
-                            className="text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
-                          >
-                            Deactivate
-                          </button>
+                {visibleMembers.map((member) => {
+                  const loginManaged = isPlacementMemberLoginManaged(member);
+                  return (
+                    <tr
+                      key={member.id}
+                      className="hover:bg-slate-50/70 transition-colors"
+                    >
+                      <td className="px-4 py-3 font-medium text-slate-900">
+                        {member.full_name || '—'}
+                      </td>
+                      <td className="px-4 py-3 text-slate-600">
+                        {member.email || '—'}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        {loginManaged ? (
+                          <span className="inline-flex items-center px-2 py-0.5 text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200 rounded-md">
+                            Has login
+                          </span>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => void handleActivate(member)}
-                            aria-label={`Activate placement member ${member.full_name}`}
-                            className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
-                          >
-                            Activate
-                          </button>
+                          <span className="inline-flex items-center px-2 py-0.5 text-xs font-medium bg-slate-100 text-slate-600 border border-slate-200 rounded-md">
+                            No login
+                          </span>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(member)}
-                          aria-label={`Delete placement member ${member.full_name}`}
-                          className="text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span
+                          className={`text-xs font-medium ${
+                            member.active ? 'text-emerald-700' : 'text-slate-500'
+                          }`}
                         >
-                          Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          {member.active ? 'Active' : 'Inactive'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {loginManaged ? (
+                          <span className="text-xs text-slate-500">
+                            Managed in Staff. Change the role or details there.
+                          </span>
+                        ) : (
+                          <div className="inline-flex items-center justify-end gap-3">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(member)}
+                              aria-label={`Edit placement member ${member.full_name}`}
+                              className="text-xs font-medium text-blue-700 hover:text-blue-900 whitespace-nowrap"
+                            >
+                              Edit
+                            </button>
+                            {member.active ? (
+                              <button
+                                type="button"
+                                onClick={() => setDeactivateTarget(member)}
+                                aria-label={`Deactivate placement member ${member.full_name}`}
+                                className="text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
+                              >
+                                Deactivate
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleActivate(member)}
+                                aria-label={`Activate placement member ${member.full_name}`}
+                                className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                              >
+                                Activate
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(member)}
+                              aria-label={`Delete placement member ${member.full_name}`}
+                              className="text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -498,6 +586,12 @@ export function PlacementTeamView() {
         }
       >
         <form onSubmit={handleSave} className="space-y-4">
+          {!editingMemberId && (
+            <p className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 leading-relaxed">
+              Use this only for people who do not need a login. To give someone a login, create it in Supabase and set the role to Placement team on the Staff screen. It will appear here automatically.
+            </p>
+          )}
+
           {formError && (
             <div
               role="alert"

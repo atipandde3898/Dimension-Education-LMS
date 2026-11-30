@@ -1559,6 +1559,8 @@ export function CandidateDetailView({
         candidateId={candidateId}
         adminUserId={adminUserId}
         candidateLabel={`${overview.full_name} (${overview.candidate_code})`}
+        candidateName={overview.full_name}
+        candidateCode={overview.candidate_code}
         onFeesUpdated={() => void loadDetail(false)}
       />
 

@@ -3,12 +3,12 @@ import { supabase } from '../../lib/supabase';
 import type {
   Batch,
   Candidate,
-  CandidateApplication,
   CandidateCv,
   CandidateDocument,
   CandidateEducation,
   CandidateFeesSummary,
   CandidateOpportunity,
+  CandidateOpportunityHistoryItem,
   CandidateOverview,
   CandidatePan,
   CandidateWork,
@@ -123,19 +123,17 @@ export function CandidatePortal({
   const [timetableSlots, setTimetableSlots] = useState<TimetableSlot[]>([]);
   const [batchSessions, setBatchSessions] = useState<ClassSession[]>([]);
 
-  // Open unanswered placement opportunities & submitted applications
+  // Open unanswered placement opportunities & complete opportunity history
   const [candidateOpportunities, setCandidateOpportunities] = useState<
     CandidateOpportunity[]
   >([]);
   const [opportunitiesError, setOpportunitiesError] = useState<string | null>(
     null,
   );
-  const [myApplications, setMyApplications] = useState<CandidateApplication[]>(
-    [],
-  );
-  const [applicationsError, setApplicationsError] = useState<string | null>(
-    null,
-  );
+  const [opportunityHistory, setOpportunityHistory] = useState<
+    CandidateOpportunityHistoryItem[]
+  >([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -184,8 +182,8 @@ export function CandidatePortal({
         setBatchSessions([]);
         setCandidateOpportunities([]);
         setOpportunitiesError(null);
-        setMyApplications([]);
-        setApplicationsError(null);
+        setOpportunityHistory([]);
+        setHistoryError(null);
         setLoading(false);
         setRefreshing(false);
         return;
@@ -255,7 +253,7 @@ export function CandidatePortal({
         sessionsRes,
         onbRes,
         oppsRes,
-        appsRes,
+        historyRes,
       ] = await Promise.all([
         client
           .from('v_candidate_overview')
@@ -326,7 +324,7 @@ export function CandidatePortal({
             'recipient_id, opportunity_id, company, job_title, description, jd_path, package_min_lakhs, package_max_lakhs, sent_at, expires_at',
           )
           .order('expires_at', { ascending: true }),
-        client.rpc('my_applications'),
+        client.rpc('my_opportunity_history'),
       ]);
 
       // Note: fee_plans direct read is optional if RLS restricts candidates to v_candidate_fees
@@ -408,12 +406,14 @@ export function CandidatePortal({
           (oppsRes.data as CandidateOpportunity[]) ?? [],
         );
       }
-      if (appsRes.error) {
-        setApplicationsError(formatDbError(appsRes.error));
-        setMyApplications([]);
+      if (historyRes.error) {
+        setHistoryError(formatDbError(historyRes.error));
+        setOpportunityHistory([]);
       } else {
-        setApplicationsError(null);
-        setMyApplications((appsRes.data as CandidateApplication[]) ?? []);
+        setHistoryError(null);
+        setOpportunityHistory(
+          (historyRes.data as CandidateOpportunityHistoryItem[]) ?? [],
+        );
       }
 
       // Signed URL for profile photo avatar
@@ -569,14 +569,14 @@ export function CandidatePortal({
           avatarUrl={avatarUrl}
           unansweredOpportunitiesCount={unansweredOpportunitiesCount}
           soonestOpportunity={soonestWaitingOpportunity}
-          myApplications={myApplications}
+          opportunityHistory={opportunityHistory}
           onGoToOnboarding={() => setActiveSection('onboarding')}
           onGoToOpportunities={() => {
             setOpportunitiesTab('open');
             setActiveSection('opportunities');
           }}
-          onGoToMyApplications={() => {
-            setOpportunitiesTab('my_applications');
+          onGoToHistory={() => {
+            setOpportunitiesTab('history');
             setActiveSection('opportunities');
           }}
           onGoToFees={() => setActiveSection('fees')}
@@ -598,8 +598,8 @@ export function CandidatePortal({
           onChangeTab={setOpportunitiesTab}
           opportunities={candidateOpportunities}
           opportunitiesError={opportunitiesError}
-          applications={myApplications}
-          applicationsError={applicationsError}
+          history={opportunityHistory}
+          historyError={historyError}
           cv={cv}
           onboardingStatus={onboardingStatus}
           education={education}

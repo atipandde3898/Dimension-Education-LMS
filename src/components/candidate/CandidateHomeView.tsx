@@ -10,11 +10,11 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  CandidateApplication,
   CandidateCv,
   CandidateDocument,
   CandidateEducation,
   CandidateOpportunity,
+  CandidateOpportunityHistoryItem,
   CandidateOverview,
   CandidateWork,
   InstallmentStatus,
@@ -22,6 +22,7 @@ import type {
   Payment,
 } from '../../types/database';
 import {
+  computeCandidateHistorySummary,
   findNextDueInstallment,
   formatCandidateClosingCountdown,
   formatCandidateStatusLabel,
@@ -30,7 +31,7 @@ import {
   formatTicketDateTime,
   getInitials,
   getInstallmentDueRelativeText,
-  getMostRecentUpdatedApplication,
+  getMostRecentUpdatedHistoryApplication,
 } from '../../utils/domain';
 import { InstallmentStateBadge } from '../ui/FeeWidgets';
 
@@ -46,10 +47,10 @@ interface CandidateHomeViewProps {
   avatarUrl?: string | null;
   unansweredOpportunitiesCount?: number;
   soonestOpportunity?: CandidateOpportunity | null;
-  myApplications?: CandidateApplication[];
+  opportunityHistory?: CandidateOpportunityHistoryItem[];
   onGoToOnboarding: () => void;
   onGoToOpportunities?: () => void;
-  onGoToMyApplications?: () => void;
+  onGoToHistory?: () => void;
   onGoToFees: () => void;
 }
 
@@ -65,13 +66,15 @@ export function CandidateHomeView({
   avatarUrl,
   unansweredOpportunitiesCount = 0,
   soonestOpportunity = null,
-  myApplications = [],
+  opportunityHistory = [],
   onGoToOnboarding,
   onGoToOpportunities,
-  onGoToMyApplications,
+  onGoToHistory,
   onGoToFees,
 }: CandidateHomeViewProps) {
-  const latestApplicationUpdate = getMostRecentUpdatedApplication(myApplications);
+  const historySummary = computeCandidateHistorySummary(opportunityHistory);
+  const latestApplicationUpdate =
+    getMostRecentUpdatedHistoryApplication(opportunityHistory);
   const firstName =
     overview.full_name?.trim().split(/\s+/)[0] || overview.full_name || 'Candidate';
   const initials = getInitials(overview.full_name);
@@ -314,49 +317,56 @@ export function CandidateHomeView({
         </section>
       )}
 
-      {/* My applications summary card */}
-      {onGoToMyApplications && (
+      {/* Opportunities so far summary card */}
+      {onGoToHistory && (
         <section
-          aria-label="My applications"
+          aria-label="Opportunities so far"
           className="p-5 sm:p-6 bg-white border border-[#E3E9F0] rounded-xl shadow-soft flex flex-col sm:flex-row sm:items-center justify-between gap-4"
         >
           <div className="flex items-start gap-4 min-w-0">
             <div className="w-11 h-11 rounded-xl bg-[#E8F0FA] text-[#2F6FB0] flex items-center justify-center shrink-0">
               <ClipboardCheck className="w-5 h-5" />
             </div>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <h2 className="text-base sm:text-lg font-bold font-display text-[#0B1F3A]">
-                  My applications
-                </h2>
-                <span className="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-[#E8F0FA] text-[#2F6FB0] border border-[#BFD7F2] tabular-nums">
-                  {myApplications.length}
+            <div className="min-w-0 space-y-1">
+              <h2 className="text-base sm:text-lg font-bold font-display text-[#0B1F3A]">
+                Opportunities so far: {historySummary.total}
+              </h2>
+
+              <p className="text-xs sm:text-sm text-[#5B6B7F]">
+                <span className="font-medium text-[#2F6FB0]">
+                  {historySummary.interested} interested
+                </span>{' '}
+                ·{' '}
+                <span className="font-medium text-[#5B6B7F]">
+                  {historySummary.notInterested} not interested
+                </span>{' '}
+                ·{' '}
+                <span className="font-medium text-[#C98A0B]">
+                  {historySummary.missed} missed
                 </span>
-              </div>
+              </p>
 
               {latestApplicationUpdate ? (
-                <p className="mt-1 text-xs sm:text-sm text-[#5B6B7F]">
-                  Most recent update:{' '}
+                <p className="text-xs sm:text-sm text-[#5B6B7F]">
+                  Latest update:{' '}
                   <span className="font-semibold text-[#0B1F3A]">
                     {latestApplicationUpdate.summaryText}
                   </span>
                 </p>
-              ) : (
-                <p className="mt-1 text-xs sm:text-sm text-[#5B6B7F]">
-                  {myApplications.length === 0
-                    ? 'You have not applied to any opportunities yet.'
-                    : 'Waiting for placement team status updates on your applications.'}
+              ) : historySummary.total === 0 ? (
+                <p className="text-xs sm:text-sm text-[#5B6B7F]">
+                  No opportunities have been shared with you yet.
                 </p>
-              )}
+              ) : null}
             </div>
           </div>
 
           <button
             type="button"
-            onClick={onGoToMyApplications}
+            onClick={onGoToHistory}
             className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#0B1F3A] bg-white border border-[#E3E9F0] hover:bg-[#F5F8FB] rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-center"
           >
-            View my applications
+            View history
             <ArrowRight className="w-4 h-4 text-[#0FA3A3]" />
           </button>
         </section>

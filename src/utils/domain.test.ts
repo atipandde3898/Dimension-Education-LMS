@@ -108,6 +108,24 @@ import {
   sanitizeStoredSmeBatchTab,
   shouldAllowPipelineStageEmail,
   sortCandidateApplicationsNewestFirst,
+  isPlacementMemberLoginManaged,
+  hasPlacementMemberWithEmail,
+  validateNewPlacementMemberInput,
+  computeCandidateHistorySummary,
+  sortCandidateHistoryNewestFirst,
+  filterAndSearchCandidateHistory,
+  formatHistoryOpenStatusBadge,
+  getMostRecentUpdatedHistoryApplication,
+  formatTimestampDateIst,
+  MAX_FINANCE_EMAIL_NOTE_LENGTH,
+  sanitizeStoredAdminPaymentsTab,
+  formatPaymentFinanceEmailBadge,
+  hasPaymentBeenEmailedToFinance,
+  isFinanceEmailSendDisabled,
+  validateFinanceEmailNote,
+  buildRequestFinanceEmailRpcParams,
+  sortConfirmedPaymentsNewestFirst,
+  buildFinanceEmailPreviewModel,
 } from './domain';
 import {
   INTERESTED_CANDIDATES_EXCEL_HEADERS,
@@ -121,6 +139,7 @@ import * as XLSX from 'xlsx';
 import type {
   Batch,
   CandidateApplication,
+  CandidateOpportunityHistoryItem,
   CandidateOverview,
   CandidateProfileFull,
   InstallmentStatus,
@@ -2613,7 +2632,8 @@ test('isImageFile, formatUploadError, and portal sessionStorage sanitizers handl
   assert.equal(sanitizeStoredCandidateSection(null), null);
 
   assert.equal(sanitizeStoredOpportunitiesTab('open'), 'open');
-  assert.equal(sanitizeStoredOpportunitiesTab('my_applications'), 'my_applications');
+  assert.equal(sanitizeStoredOpportunitiesTab('history'), 'history');
+  assert.equal(sanitizeStoredOpportunitiesTab('my_applications'), 'history');
   assert.equal(sanitizeStoredOpportunitiesTab('invalid'), null);
 
   assert.equal(sanitizeStoredAdminSection('batches'), 'batches');
@@ -2630,9 +2650,411 @@ test('isImageFile, formatUploadError, and portal sessionStorage sanitizers handl
   assert.equal(sanitizeStoredSmeBatchTab('unknown'), null);
 });
 
+test('placement team login-managed detection and case-insensitive duplicate email prevention', () => {
+  assert.equal(isPlacementMemberLoginManaged({ profile_id: 'prof-123' }), true);
+  assert.equal(isPlacementMemberLoginManaged({ profile_id: null }), false);
+  assert.equal(isPlacementMemberLoginManaged({}), false);
+  assert.equal(isPlacementMemberLoginManaged(null), false);
 
+  const existing = [
+    { id: 'pm-1', email: 'ananya.rao@institute.edu' },
+    { id: 'pm-2', email: 'ROHIT.SHARMA@institute.edu' },
+  ];
 
+  // Exact case-insensitive match blocks insertion with exact required message
+  assert.equal(hasPlacementMemberWithEmail(existing, 'ANANYA.RAO@INSTITUTE.EDU'), true);
+  assert.equal(hasPlacementMemberWithEmail(existing, '  rohit.sharma@institute.edu '), true);
+  assert.equal(hasPlacementMemberWithEmail(existing, 'rohit.sharma@institute.edu', 'pm-2'), false);
+  assert.equal(hasPlacementMemberWithEmail(existing, 'new.member@institute.edu'), false);
 
+  const dupResult = validateNewPlacementMemberInput(
+    { fullName: 'Ananya Rao', email: 'Ananya.Rao@Institute.EDU' },
+    existing,
+  );
+  assert.deepEqual(dupResult, {
+    ok: false,
+    error: 'This person is already on the list.',
+  });
 
+  const okResult = validateNewPlacementMemberInput(
+    { fullName: '  Kavita Iyer  ', email: '  Kavita.Iyer@Institute.EDU  ' },
+    existing,
+  );
+  assert.deepEqual(okResult, {
+    ok: true,
+    fullName: 'Kavita Iyer',
+    email: 'kavita.iyer@institute.edu',
+  });
+});
 
+test('candidate opportunity history summary, filters, search, badges, and home card latest update work accurately', () => {
+  const sampleHistory: CandidateOpportunityHistoryItem[] = [
+    {
+      recipient_id: 'rec-1',
+      opportunity_id: 'opp-1',
+      company: 'Acme Corp',
+      job_title: 'SAP FICO Consultant',
+      description: 'End-to-end S/4HANA implementation role.',
+      jd_path: 'opp-1/jd.pdf',
+      package_min_lakhs: 8,
+      package_max_lakhs: 12,
+      sent_at: '2026-11-10T09:00:00Z',
+      expires_at: '2026-11-12T09:00:00Z',
+      response: 'interested',
+      responded_at: '2026-11-10T11:00:00Z',
+      pipeline_stage: 'shortlisted',
+      stage_updated_at: '2026-11-14T10:30:00Z',
+      cancelled: false,
+      status: 'interested',
+    },
+    {
+      recipient_id: 'rec-2',
+      opportunity_id: 'opp-2',
+      company: 'Globex Technologies',
+      job_title: 'SAP MM Analyst',
+      description: 'Procurement support.',
+      jd_path: null,
+      package_min_lakhs: 6,
+      package_max_lakhs: 9,
+      sent_at: '2026-11-15T10:00:00Z',
+      expires_at: '2026-11-17T10:00:00Z',
+      response: 'interested',
+      responded_at: '2026-11-15T12:00:00Z',
+      pipeline_stage: 'interview',
+      stage_updated_at: '2026-11-16T15:00:00Z',
+      cancelled: true,
+      status: 'interested',
+    },
+    {
+      recipient_id: 'rec-3',
+      opportunity_id: 'opp-3',
+      company: 'Initech Systems',
+      job_title: 'SAP SD Trainee',
+      description: null,
+      jd_path: null,
+      package_min_lakhs: null,
+      package_max_lakhs: null,
+      sent_at: '2026-11-05T08:00:00Z',
+      expires_at: '2026-11-07T08:00:00Z',
+      response: 'not_interested',
+      responded_at: '2026-11-05T14:00:00Z',
+      pipeline_stage: null,
+      stage_updated_at: null,
+      cancelled: false,
+      status: 'not_interested',
+    },
+    {
+      recipient_id: 'rec-4',
+      opportunity_id: 'opp-4',
+      company: 'Stark Industries',
+      job_title: 'ABAP Developer',
+      description: null,
+      jd_path: null,
+      package_min_lakhs: null,
+      package_max_lakhs: null,
+      sent_at: '2026-11-01T08:00:00Z',
+      expires_at: '2026-11-02T08:00:00Z',
+      response: null,
+      responded_at: null,
+      pipeline_stage: null,
+      stage_updated_at: null,
+      cancelled: false,
+      status: 'missed',
+    },
+    {
+      recipient_id: 'rec-5',
+      opportunity_id: 'opp-5',
+      company: 'Wayne Enterprises',
+      job_title: 'SAP Basis Engineer',
+      description: null,
+      jd_path: null,
+      package_min_lakhs: null,
+      package_max_lakhs: null,
+      sent_at: '2026-11-12T08:00:00Z',
+      expires_at: '2026-11-14T08:00:00Z',
+      response: null,
+      responded_at: null,
+      pipeline_stage: null,
+      stage_updated_at: null,
+      cancelled: true,
+      status: 'cancelled',
+    },
+    {
+      recipient_id: 'rec-6',
+      opportunity_id: 'opp-6',
+      company: 'Umbrella Digital',
+      job_title: 'SAP BTP Associate',
+      description: 'Open role.',
+      jd_path: 'opp-6/jd.pdf',
+      package_min_lakhs: 7,
+      package_max_lakhs: 10,
+      sent_at: '2026-11-17T06:00:00Z',
+      expires_at: '2026-11-18T12:00:00Z',
+      response: null,
+      responded_at: null,
+      pipeline_stage: null,
+      stage_updated_at: null,
+      cancelled: false,
+      status: 'open',
+    },
+  ];
+
+  // Summary counts: interested includes rec-2 even though cancelled=true
+  const summary = computeCandidateHistorySummary(sampleHistory);
+  assert.deepEqual(summary, {
+    total: 6,
+    interested: 2,
+    notInterested: 1,
+    missed: 1,
+    cancelled: 1,
+    missedOrClosed: 2,
+    open: 1,
+  });
+
+  // Newest-first sorting by sent_at
+  const sortedIds = sortCandidateHistoryNewestFirst(sampleHistory).map(
+    (r) => r.recipient_id,
+  );
+  assert.deepEqual(sortedIds, [
+    'rec-6',
+    'rec-2',
+    'rec-5',
+    'rec-1',
+    'rec-3',
+    'rec-4',
+  ]);
+
+  // Filter chips
+  assert.deepEqual(
+    filterAndSearchCandidateHistory(sampleHistory, 'interested', '').map(
+      (r) => r.recipient_id,
+    ),
+    ['rec-2', 'rec-1'],
+  );
+  assert.deepEqual(
+    filterAndSearchCandidateHistory(sampleHistory, 'missed_closed', '').map(
+      (r) => r.recipient_id,
+    ),
+    ['rec-5', 'rec-4'],
+  );
+  assert.deepEqual(
+    filterAndSearchCandidateHistory(sampleHistory, 'not_interested', '').map(
+      (r) => r.recipient_id,
+    ),
+    ['rec-3'],
+  );
+  assert.deepEqual(
+    filterAndSearchCandidateHistory(sampleHistory, 'open', '').map(
+      (r) => r.recipient_id,
+    ),
+    ['rec-6'],
+  );
+
+  // Search by company or job title (case-insensitive)
+  assert.deepEqual(
+    filterAndSearchCandidateHistory(sampleHistory, 'all', 'fico').map(
+      (r) => r.recipient_id,
+    ),
+    ['rec-1'],
+  );
+  assert.deepEqual(
+    filterAndSearchCandidateHistory(sampleHistory, 'all', 'wayne').map(
+      (r) => r.recipient_id,
+    ),
+    ['rec-5'],
+  );
+
+  // Open status badge text
+  const nowMs = new Date('2026-11-17T08:00:00Z').getTime();
+  assert.equal(
+    formatHistoryOpenStatusBadge('2026-11-17T08:45:00Z', nowMs),
+    'Open. Closes in 45 min',
+  );
+  assert.equal(
+    formatHistoryOpenStatusBadge('2026-11-17T12:30:00Z', nowMs),
+    'Open. Closes in 4 h 30 min',
+  );
+  assert.equal(
+    formatHistoryOpenStatusBadge('2026-11-18T12:00:00Z', nowMs),
+    'Open. Closes in 1 d 4 h',
+  );
+
+  // Latest Home card update picks newest stage_updated_at among interested rows
+  const latest = getMostRecentUpdatedHistoryApplication(sampleHistory);
+  assert.equal(latest?.item.recipient_id, 'rec-2');
+  assert.equal(latest?.summaryText, 'Globex Technologies: Interview stage');
+
+  // no_show in interested history maps to "Not selected"
+  const noShowLatest = getMostRecentUpdatedHistoryApplication([
+    {
+      ...sampleHistory[0],
+      pipeline_stage: 'no_show',
+    },
+  ]);
+  assert.equal(noShowLatest?.summaryText, 'Acme Corp: Not selected');
+  assert.equal(noShowLatest?.status.tone, 'grey');
+
+  // IST timestamp date formatting handles timezone boundaries and 3-letter months (Sep, not Sept)
+  assert.equal(formatTimestampDateIst('2026-11-17T20:30:00Z'), '18-Nov-2026');
+  assert.equal(formatTimestampDateIst('2026-09-15T10:00:00Z'), '15-Sep-2026');
+  assert.equal(formatTicketDateTime('2026-09-15T10:00:00Z'), '15-Sep-2026, 3:30 PM');
+  assert.equal(formatTimestampDateIst('2026-11-17'), '17-Nov-2026');
+});
+
+test('finance email status badges, resend detection, note validation, preview model, and confirmed payment sorting work accurately', () => {
+  assert.equal(sanitizeStoredAdminPaymentsTab('pending'), 'pending');
+  assert.equal(sanitizeStoredAdminPaymentsTab('confirmed'), 'confirmed');
+  assert.equal(sanitizeStoredAdminPaymentsTab('invalid'), null);
+
+  assert.equal(formatPaymentFinanceEmailBadge(null), null);
+  assert.equal(
+    formatPaymentFinanceEmailBadge({
+      payment_id: 'p-1',
+      last_requested_at: null,
+      last_sent_at: null,
+      waiting: false,
+      last_error: null,
+    }),
+    null,
+  );
+
+  // Waiting takes precedence and renders blue badge
+  assert.deepEqual(
+    formatPaymentFinanceEmailBadge({
+      payment_id: 'p-1',
+      last_requested_at: '2026-11-19T08:00:00Z',
+      last_sent_at: '2026-11-18T08:00:00Z',
+      waiting: true,
+      last_error: null,
+    }),
+    {
+      tone: 'blue',
+      label: 'Waiting to be sent (within about 5 minutes)',
+    },
+  );
+  assert.equal(
+    isFinanceEmailSendDisabled({
+      payment_id: 'p-1',
+      last_requested_at: '2026-11-19T08:00:00Z',
+      last_sent_at: null,
+      waiting: true,
+      last_error: null,
+    }),
+    true,
+  );
+
+  // Emailed green badge in DD-MMM-YYYY IST format
+  const sentStatus = {
+    payment_id: 'p-2',
+    last_requested_at: '2026-11-18T09:00:00Z',
+    last_sent_at: '2026-11-18T20:00:00Z', // 19-Nov-2026 in IST
+    waiting: false,
+    last_error: null,
+  };
+  assert.deepEqual(formatPaymentFinanceEmailBadge(sentStatus), {
+    tone: 'green',
+    label: 'Emailed to finance on 19-Nov-2026',
+  });
+  assert.equal(hasPaymentBeenEmailedToFinance(sentStatus), true);
+  assert.equal(isFinanceEmailSendDisabled(sentStatus), false);
+
+  // Failed red badge only when no sent date and waiting is false
+  assert.deepEqual(
+    formatPaymentFinanceEmailBadge({
+      payment_id: 'p-3',
+      last_requested_at: '2026-11-19T08:00:00Z',
+      last_sent_at: null,
+      waiting: false,
+      last_error: 'SMTP timeout',
+    }),
+    {
+      tone: 'red',
+      label: 'Failed: SMTP timeout',
+    },
+  );
+
+  // Note validation & RPC params
+  assert.deepEqual(validateFinanceEmailNote('   '), { ok: true, note: null });
+  assert.deepEqual(validateFinanceEmailNote('  Verified against bank statement  '), {
+    ok: true,
+    note: 'Verified against bank statement',
+  });
+  const tooLong = 'a'.repeat(MAX_FINANCE_EMAIL_NOTE_LENGTH + 1);
+  assert.equal(validateFinanceEmailNote(tooLong).ok, false);
+
+  assert.deepEqual(
+    buildRequestFinanceEmailRpcParams('pay-123', '  Urgent receipt '),
+    {
+      ok: true,
+      params: { p_payment: 'pay-123', p_note: 'Urgent receipt' },
+    },
+  );
+  assert.equal(buildRequestFinanceEmailRpcParams('', 'note').ok, false);
+
+  // Preview model with missing transaction ID and no proof
+  assert.deepEqual(
+    buildFinanceEmailPreviewModel({
+      candidateName: 'Aarav Mehta',
+      candidateCode: 'DE-26-001',
+      amount: 125000,
+      paidOn: '2026-11-15',
+      reference: '   ',
+      proofPath: null,
+    }),
+    {
+      candidateDisplay: 'Aarav Mehta (DE-26-001)',
+      amountFormatted: '₹1,25,000',
+      paidDateFormatted: '15-Nov-2026',
+      transactionIdDisplay: 'Not provided',
+      hasTransactionId: false,
+      proofStatusText: 'No proof file',
+    },
+  );
+
+  // Preview model with transaction ID and attached proof
+  assert.deepEqual(
+    buildFinanceEmailPreviewModel({
+      candidateName: 'Priya Nair',
+      candidateCode: 'DE-26-002',
+      amount: 50000,
+      paidOn: '2026-09-05',
+      reference: 'UTR998877',
+      proofPath: 'cand-2/payments/receipt.pdf',
+    }),
+    {
+      candidateDisplay: 'Priya Nair (DE-26-002)',
+      amountFormatted: '₹50,000',
+      paidDateFormatted: '05-Sep-2026',
+      transactionIdDisplay: 'UTR998877',
+      hasTransactionId: true,
+      proofStatusText: 'Proof file: attached',
+    },
+  );
+
+  // Confirmed payments newest first sorting
+  const sortedConfirmed = sortConfirmedPaymentsNewestFirst([
+    {
+      id: 'p-old',
+      confirmed_at: '2026-11-10T10:00:00Z',
+      created_at: '2026-11-09T10:00:00Z',
+      paid_on: '2026-11-09',
+    },
+    {
+      id: 'p-newest',
+      confirmed_at: '2026-11-18T12:00:00Z',
+      created_at: '2026-11-17T12:00:00Z',
+      paid_on: '2026-11-17',
+    },
+    {
+      id: 'p-mid',
+      confirmed_at: '2026-11-15T12:00:00Z',
+      created_at: '2026-11-15T10:00:00Z',
+      paid_on: '2026-11-15',
+    },
+  ]);
+  assert.deepEqual(
+    sortedConfirmed.map((p) => p.id),
+    ['p-newest', 'p-mid', 'p-old'],
+  );
+});
 

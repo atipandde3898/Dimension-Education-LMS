@@ -12,14 +12,15 @@ import {
   Eye,
   Info,
   RefreshCw,
+  Search,
   X,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type {
-  CandidateApplication,
   CandidateCv,
   CandidateEducation,
   CandidateOpportunity,
+  CandidateOpportunityHistoryItem,
   CandidateWork,
   OnboardingStatus,
 } from '../../types/database';
@@ -27,24 +28,31 @@ import {
   APPLICATION_PROGRESS_STEPS,
   CANDIDATE_DOCS_BUCKET,
   type CandidateApplicationStatusTone,
+  type CandidateHistoryFilterChip,
   OPPORTUNITY_FILES_BUCKET,
+  computeCandidateHistorySummary,
+  filterAndSearchCandidateHistory,
   formatCandidateApplicationStatus,
   formatCandidateClosingCountdown,
   formatCandidatePackageRangeInr,
-  formatDate,
   formatDbError,
+  formatHistoryOpenStatusBadge,
   formatTicketDateTime,
+  formatTimestampDateIst,
   isCandidateOpportunityApplyBlocked,
   isCandidateOpportunityLive,
-  sortCandidateApplicationsNewestFirst,
   sortCandidateOpportunitiesSoonestFirst,
 } from '../../utils/domain';
+import {
+  readSessionDraft,
+  writeSessionDraft,
+} from '../../utils/formDraft';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { DocumentPreviewModal } from '../ui/DocumentWidgets';
 import { EmptyState, ErrorState } from '../ui/States';
 import { ApplyWithCvModal } from './ApplyWithCvModal';
 
-export type CandidateOpportunitiesTab = 'open' | 'my_applications';
+export type CandidateOpportunitiesTab = 'open' | 'history';
 
 interface CandidateOpportunitiesViewProps {
   candidateId: string;
@@ -52,8 +60,8 @@ interface CandidateOpportunitiesViewProps {
   onChangeTab: (tab: CandidateOpportunitiesTab) => void;
   opportunities: CandidateOpportunity[];
   opportunitiesError?: string | null;
-  applications: CandidateApplication[];
-  applicationsError?: string | null;
+  history: CandidateOpportunityHistoryItem[];
+  historyError?: string | null;
   cv: CandidateCv | null;
   onboardingStatus: OnboardingStatus | null;
   education: CandidateEducation | null;
@@ -84,8 +92,8 @@ export function CandidateOpportunitiesView({
   onChangeTab,
   opportunities,
   opportunitiesError = null,
-  applications,
-  applicationsError = null,
+  history,
+  historyError = null,
   cv,
   onboardingStatus,
   education,
@@ -95,10 +103,40 @@ export function CandidateOpportunitiesView({
   onRefresh,
   refreshing = false,
 }: CandidateOpportunitiesViewProps) {
+  const historyUiStorageKey = `de_cand_opp_history_ui_${candidateId}`;
+  const initialHistoryUi = readSessionDraft<{
+    filter?: CandidateHistoryFilterChip;
+    search?: string;
+  }>(historyUiStorageKey);
+
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [expandedDescIds, setExpandedDescIds] = useState<Record<string, boolean>>(
     {},
   );
+  const [historyFilter, setHistoryFilter] =
+    useState<CandidateHistoryFilterChip>(() => {
+      const f = initialHistoryUi?.filter;
+      if (
+        f === 'all' ||
+        f === 'interested' ||
+        f === 'not_interested' ||
+        f === 'missed_closed' ||
+        f === 'open'
+      ) {
+        return f;
+      }
+      return 'all';
+    });
+  const [historySearch, setHistorySearch] = useState(
+    () => initialHistoryUi?.search ?? '',
+  );
+
+  useEffect(() => {
+    writeSessionDraft(historyUiStorageKey, {
+      filter: historyFilter,
+      search: historySearch,
+    });
+  }, [historyUiStorageKey, historyFilter, historySearch]);
 
   // Document preview (JD from opportunity-files OR current CV from candidate-docs)
   const [previewTarget, setPreviewTarget] = useState<{
@@ -148,9 +186,15 @@ export function CandidateOpportunitiesView({
     [opportunities, nowMs],
   );
 
-  const sortedApplications = useMemo(
-    () => sortCandidateApplicationsNewestFirst(applications),
-    [applications],
+  const historySummary = useMemo(
+    () => computeCandidateHistorySummary(history),
+    [history],
+  );
+
+  const visibleHistory = useMemo(
+    () =>
+      filterAndSearchCandidateHistory(history, historyFilter, historySearch),
+    [history, historyFilter, historySearch],
   );
 
   const applyBlocked = isCandidateOpportunityApplyBlocked(onboardingStatus, {
@@ -200,7 +244,7 @@ export function CandidateOpportunitiesView({
           <p className="mt-1 text-sm text-[#5B6B7F]">
             {activeTab === 'open'
               ? 'Open roles awaiting your response, ordered by the soonest deadline.'
-              : 'Roles you have applied to and their current status updates.'}
+              : 'Complete history of opportunities shared with you and their current updates.'}
           </p>
         </div>
 
@@ -217,7 +261,7 @@ export function CandidateOpportunitiesView({
         </button>
       </div>
 
-      {/* Top Tabs: Open vs My applications */}
+      {/* Top Tabs: Open vs History */}
       <div className="border-b border-[#E3E9F0]">
         <div
           role="tablist"
@@ -252,25 +296,25 @@ export function CandidateOpportunitiesView({
           <button
             type="button"
             role="tab"
-            id="tab-my-applications"
-            aria-selected={activeTab === 'my_applications'}
-            aria-controls="panel-my-applications"
-            onClick={() => onChangeTab('my_applications')}
+            id="tab-opportunity-history"
+            aria-selected={activeTab === 'history'}
+            aria-controls="panel-opportunity-history"
+            onClick={() => onChangeTab('history')}
             className={`pb-3 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap flex items-center gap-2 ${
-              activeTab === 'my_applications'
+              activeTab === 'history'
                 ? 'border-[#0FA3A3] text-[#0B1F3A] dark:text-[#2CC4C4]'
                 : 'border-transparent text-[#5B6B7F] hover:text-[#0B1F3A] hover:border-[#D1DCE8]'
             }`}
           >
-            <span>My applications</span>
+            <span>History</span>
             <span
               className={`px-2 py-0.5 text-xs font-semibold rounded-full tabular-nums ${
-                activeTab === 'my_applications'
+                activeTab === 'history'
                   ? 'bg-[#E6F6F6] text-[#0B7C7C] dark:bg-[#12294A] dark:text-[#2CC4C4]'
                   : 'bg-[#F5F8FB] text-[#5B6B7F]'
               }`}
             >
-              {sortedApplications.length}
+              {historySummary.total}
             </span>
           </button>
         </div>
@@ -507,253 +551,464 @@ export function CandidateOpportunitiesView({
         </div>
       ) : (
         <div
-          id="panel-my-applications"
+          id="panel-opportunity-history"
           role="tabpanel"
-          aria-labelledby="tab-my-applications"
-          className="space-y-4"
+          aria-labelledby="tab-opportunity-history"
+          className="space-y-5"
         >
-          {applicationsError ? (
+          {historyError ? (
             <ErrorState
-              title="Could not load your applications"
-              message={applicationsError}
+              title="Could not load opportunity history"
+              message={historyError}
               onRetry={() => void onRefresh()}
             />
-          ) : sortedApplications.length === 0 ? (
+          ) : historySummary.total === 0 ? (
             <EmptyState
-              title="No applications yet"
-              description="You have not applied to any opportunities yet."
+              title="No opportunities have been shared with you yet."
+              description="Opportunities shared by the placement team will appear here."
             />
           ) : (
-            <div className="space-y-4">
-              {sortedApplications.map((app) => {
-                const statusInfo = formatCandidateApplicationStatus(
-                  app.pipeline_stage,
-                );
-                const packageText = formatCandidatePackageRangeInr(
-                  app.package_min_lakhs,
-                  app.package_max_lakhs,
-                );
-                const descKey = `app-${app.recipient_id}`;
-                const isExpanded = Boolean(expandedDescIds[descKey]);
-                const hasLongDescription =
-                  Boolean(app.description) &&
-                  (app.description!.length > 240 ||
-                    app.description!.split('\n').length > 4);
+            <>
+              {/* Summary & Filter Controls */}
+              <div className="p-4 sm:p-5 bg-white border border-[#E3E9F0] rounded-xl shadow-soft space-y-4">
+                <p className="text-sm font-medium text-[#0B1F3A]">
+                  {historySummary.total} opportunities shared with you:{' '}
+                  <span className="font-semibold text-[#2F6FB0]">
+                    {historySummary.interested} interested
+                  </span>
+                  ,{' '}
+                  <span className="font-semibold text-[#5B6B7F]">
+                    {historySummary.notInterested} not interested
+                  </span>
+                  ,{' '}
+                  <span className="font-semibold text-[#C98A0B]">
+                    {historySummary.missedOrClosed} missed or closed
+                  </span>
+                </p>
 
-                return (
-                  <article
-                    key={app.recipient_id}
-                    className="p-5 sm:p-6 bg-white border border-[#E3E9F0] rounded-xl shadow-soft space-y-4"
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div
+                    role="group"
+                    aria-label="Filter opportunity history"
+                    className="flex flex-wrap items-center gap-2"
                   >
-                    {/* Card Header */}
-                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                      <div className="space-y-1 min-w-0">
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#0B7C7C]">
-                          <Briefcase className="w-3.5 h-3.5" />
-                          {app.company}
-                        </span>
-
-                        <h3 className="text-lg sm:text-xl font-bold font-display text-[#0B1F3A] tracking-tight">
-                          {app.job_title}
-                        </h3>
-
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs sm:text-sm">
-                          {packageText && (
-                            <span className="font-medium text-[#0B1F3A]">
-                              {packageText}
-                            </span>
-                          )}
-                          {packageText && (
-                            <span className="text-[#D1DCE8]" aria-hidden="true">
-                              ·
-                            </span>
-                          )}
-                          <span className="text-[#5B6B7F] tabular-nums">
-                            Applied on {formatDate(app.applied_at)}
-                          </span>
-                        </div>
-                      </div>
-
-                      {/* Status Badge + Last Update Timestamp */}
-                      <div className="flex flex-col sm:items-end gap-1 shrink-0">
-                        <span
-                          className={`inline-flex items-center px-3 py-1 text-xs font-semibold border rounded-lg w-fit ${
-                            APPLICATION_STATUS_BADGE_CLASSES[statusInfo.tone]
+                    {(
+                      [
+                        {
+                          id: 'all',
+                          label: 'All',
+                          count: historySummary.total,
+                        },
+                        {
+                          id: 'interested',
+                          label: 'Interested',
+                          count: historySummary.interested,
+                        },
+                        {
+                          id: 'not_interested',
+                          label: 'Not interested',
+                          count: historySummary.notInterested,
+                        },
+                        {
+                          id: 'missed_closed',
+                          label: 'Missed or closed',
+                          count: historySummary.missedOrClosed,
+                        },
+                        {
+                          id: 'open',
+                          label: 'Open',
+                          count: historySummary.open,
+                        },
+                      ] as Array<{
+                        id: CandidateHistoryFilterChip;
+                        label: string;
+                        count: number;
+                      }>
+                    ).map((chip) => {
+                      const selected = historyFilter === chip.id;
+                      return (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => setHistoryFilter(chip.id)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                            selected
+                              ? 'bg-[#0B1F3A] text-white border-[#0B1F3A]'
+                              : 'bg-[#F5F8FB] text-[#5B6B7F] border-[#E3E9F0] hover:text-[#0B1F3A] hover:bg-white'
                           }`}
                         >
-                          {statusInfo.label}
-                        </span>
-                        {app.stage_updated_at && (
-                          <span className="font-mono text-[11px] text-[#5B6B7F] tabular-nums">
-                            Last update: {formatTicketDateTime(app.stage_updated_at)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Closed / Cancelled Note */}
-                    {app.cancelled && (
-                      <div
-                        role="note"
-                        className="px-3.5 py-2.5 bg-[#F5F8FB] border border-[#E3E9F0] rounded-lg flex items-center gap-2 text-xs text-[#5B6B7F]"
-                      >
-                        <Info className="w-3.5 h-3.5 text-[#5B6B7F] shrink-0" />
-                        <span>
-                          This opportunity has been closed by the placement team.
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Application Progress Line */}
-                    <div
-                      aria-label={`Application progress: ${statusInfo.label}`}
-                      className="p-3.5 sm:p-4 bg-[#F5F8FB] border border-[#E3E9F0] rounded-xl"
-                    >
-                      {statusInfo.isRejected ? (
-                        <div className="flex items-center justify-between gap-2 max-w-md">
-                          <div className="flex items-center gap-2 shrink-0">
-                            <span className="w-5 h-5 rounded-full bg-[#E3E9F0] text-[#5B6B7F] flex items-center justify-center">
-                              <Check className="w-3 h-3 stroke-[2.5]" />
-                            </span>
-                            <span className="text-xs font-medium text-[#5B6B7F]">
-                              Applied
-                            </span>
-                          </div>
-                          <div className="flex-1 h-0.5 bg-[#D1DCE8]" />
-                          <div className="flex items-center gap-2 shrink-0">
-                            <span className="w-5 h-5 rounded-full bg-[#E3E9F0] text-[#5B6B7F] flex items-center justify-center">
-                              <Ban className="w-3 h-3" />
-                            </span>
-                            <span className="text-xs font-semibold text-[#5B6B7F]">
-                              Not selected
-                            </span>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="overflow-x-auto">
-                          <ol className="flex items-start justify-between min-w-[500px] gap-1">
-                            {APPLICATION_PROGRESS_STEPS.map((stepLabel, idx) => {
-                              const isCompleted = idx < statusInfo.stepIndex;
-                              const isCurrent = idx === statusInfo.stepIndex;
-                              const isLast =
-                                idx === APPLICATION_PROGRESS_STEPS.length - 1;
-
-                              return (
-                                <li
-                                  key={stepLabel}
-                                  className="flex-1 flex flex-col items-center relative"
-                                >
-                                  {/* Connecting line to next step */}
-                                  {!isLast && (
-                                    <div
-                                      aria-hidden="true"
-                                      className={`absolute top-2.5 left-1/2 w-full h-0.5 ${
-                                        idx < statusInfo.stepIndex
-                                          ? 'bg-[#0FA3A3]'
-                                          : 'bg-[#E3E9F0] dark:bg-[#23304A]'
-                                      }`}
-                                    />
-                                  )}
-
-                                  {/* Step node */}
-                                  <span
-                                    aria-current={isCurrent ? 'step' : undefined}
-                                    className={`relative z-10 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold transition-colors ${
-                                      isCompleted
-                                        ? 'bg-[#0FA3A3] text-white'
-                                        : isCurrent
-                                          ? 'bg-[#0B1F3A] text-white ring-4 ring-[#0FA3A3]/25 dark:bg-[#0FA3A3] dark:text-[#081629]'
-                                          : 'bg-white border-2 border-[#D1DCE8] text-[#8E9BAE] dark:bg-[#111A2C] dark:border-[#23304A]'
-                                    }`}
-                                  >
-                                    {isCompleted ? (
-                                      <Check className="w-3 h-3 stroke-[2.5]" />
-                                    ) : isCurrent ? (
-                                      <span className="w-1.5 h-1.5 rounded-full bg-current" />
-                                    ) : null}
-                                  </span>
-
-                                  <span
-                                    className={`mt-1.5 text-[11px] text-center leading-tight px-0.5 ${
-                                      isCurrent
-                                        ? 'font-bold text-[#0B1F3A] dark:text-[#2CC4C4]'
-                                        : isCompleted
-                                          ? 'font-medium text-[#0B7C7C]'
-                                          : 'font-normal text-[#8E9BAE]'
-                                    }`}
-                                  >
-                                    {stepLabel}
-                                  </span>
-                                </li>
-                              );
-                            })}
-                          </ol>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Expandable Description */}
-                    {app.description && (
-                      <div className="p-4 bg-[#F5F8FB] border border-[#E3E9F0] rounded-xl space-y-2">
-                        <div
-                          className={`text-xs sm:text-sm text-[#0F1B2D] whitespace-pre-wrap leading-relaxed ${
-                            hasLongDescription && !isExpanded
-                              ? 'line-clamp-3'
-                              : ''
-                          }`}
-                        >
-                          {app.description}
-                        </div>
-                        {hasLongDescription && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedDescIds((prev) => ({
-                                ...prev,
-                                [descKey]: !isExpanded,
-                              }))
-                            }
-                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#0B7C7C] hover:text-[#0B8A8A]"
+                          <span>{chip.label}</span>
+                          <span
+                            className={`font-mono text-[11px] tabular-nums ${
+                              selected ? 'text-[#2CC4C4]' : 'text-[#8E9BAE]'
+                            }`}
                           >
-                            {isExpanded ? (
+                            ({chip.count})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="relative w-full lg:w-72">
+                    <Search className="w-4 h-4 text-[#8E9BAE] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      aria-label="Search company or job title"
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                      placeholder="Search company or job title…"
+                      className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm bg-white border border-[#E3E9F0] rounded-lg placeholder:text-[#8E9BAE] focus:outline-none focus:border-[#0FA3A3]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {visibleHistory.length === 0 ? (
+                <EmptyState
+                  title="No matching opportunities"
+                  description="Try selecting a different filter or clearing your search."
+                />
+              ) : (
+                <div className="space-y-4">
+                  {visibleHistory.map((item) => {
+                    const isMissedOrCancelled =
+                      item.status === 'missed' || item.status === 'cancelled';
+                    const isInterested = item.status === 'interested';
+                    const stageInfo = isInterested
+                      ? formatCandidateApplicationStatus(item.pipeline_stage)
+                      : null;
+
+                    const packageText = !isMissedOrCancelled
+                      ? formatCandidatePackageRangeInr(
+                          item.package_min_lakhs,
+                          item.package_max_lakhs,
+                        )
+                      : null;
+                    const showDescription =
+                      !isMissedOrCancelled && Boolean(item.description);
+                    const showJdButton =
+                      !isMissedOrCancelled && Boolean(item.jd_path);
+                    const descKey = `hist-${item.recipient_id}`;
+                    const isExpanded = Boolean(expandedDescIds[descKey]);
+                    const hasLongDescription =
+                      showDescription &&
+                      (item.description!.length > 240 ||
+                        item.description!.split('\n').length > 4);
+
+                    return (
+                      <article
+                        key={item.recipient_id}
+                        className="p-5 sm:p-6 bg-white border border-[#E3E9F0] rounded-xl shadow-soft space-y-4"
+                      >
+                        {/* Card Header */}
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div className="space-y-1 min-w-0">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#0B7C7C]">
+                              <Briefcase className="w-3.5 h-3.5" />
+                              {item.company}
+                            </span>
+
+                            <h3 className="text-lg sm:text-xl font-bold font-display text-[#0B1F3A] tracking-tight">
+                              {item.job_title}
+                            </h3>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs sm:text-sm">
+                              {packageText && (
+                                <span className="font-medium text-[#0B1F3A]">
+                                  {packageText}
+                                </span>
+                              )}
+                              {packageText && (
+                                <span
+                                  className="text-[#D1DCE8]"
+                                  aria-hidden="true"
+                                >
+                                  ·
+                                </span>
+                              )}
+                              <span className="text-[#5B6B7F] tabular-nums">
+                                Shared on {formatTimestampDateIst(item.sent_at)}
+                              </span>
+                              {item.status === 'missed' && item.expires_at && (
+                                <>
+                                  <span
+                                    className="text-[#D1DCE8]"
+                                    aria-hidden="true"
+                                  >
+                                    ·
+                                  </span>
+                                  <span className="text-[#5B6B7F] tabular-nums">
+                                    Closed on{' '}
+                                    {formatTimestampDateIst(item.expires_at)}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Status Badge + Stage / Last Update */}
+                          <div className="flex flex-col sm:items-end gap-1.5 shrink-0">
+                            {item.status === 'interested' && (
                               <>
-                                <span>Show less</span>
-                                <ChevronUp className="w-3.5 h-3.5" />
-                              </>
-                            ) : (
-                              <>
-                                <span>Read full description</span>
-                                <ChevronDown className="w-3.5 h-3.5" />
+                                <div className="flex flex-wrap items-center sm:justify-end gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center px-3 py-1 text-xs font-semibold border rounded-lg w-fit ${APPLICATION_STATUS_BADGE_CLASSES.blue}`}
+                                  >
+                                    You are interested
+                                  </span>
+                                  {stageInfo && (
+                                    <span
+                                      className={`inline-flex items-center px-3 py-1 text-xs font-semibold border rounded-lg w-fit ${
+                                        APPLICATION_STATUS_BADGE_CLASSES[
+                                          stageInfo.tone
+                                        ]
+                                      }`}
+                                    >
+                                      {stageInfo.label}
+                                    </span>
+                                  )}
+                                </div>
+                                {item.stage_updated_at && (
+                                  <span className="font-mono text-[11px] text-[#5B6B7F] tabular-nums">
+                                    Last update:{' '}
+                                    {formatTicketDateTime(item.stage_updated_at)}
+                                  </span>
+                                )}
                               </>
                             )}
-                          </button>
-                        )}
-                      </div>
-                    )}
 
-                    {/* JD File Action */}
-                    {app.jd_path && (
-                      <div className="pt-3 border-t border-[#E3E9F0] flex items-center justify-between gap-3">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewTarget({
-                              storagePath: app.jd_path!,
-                              bucketName: OPPORTUNITY_FILES_BUCKET,
-                              title: `Job Description — ${app.company} (${app.job_title})`,
-                            })
-                          }
-                          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#0B1F3A] bg-white border border-[#E3E9F0] rounded-lg hover:bg-[#F5F8FB] transition-colors whitespace-nowrap"
-                        >
-                          <Eye className="w-3.5 h-3.5 text-[#0FA3A3]" />
-                          View job description
-                        </button>
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
+                            {item.status === 'not_interested' && (
+                              <span
+                                className={`inline-flex items-center px-3 py-1 text-xs font-semibold border rounded-lg w-fit ${APPLICATION_STATUS_BADGE_CLASSES.grey}`}
+                              >
+                                {item.responded_at
+                                  ? `You marked this as not interested on ${formatTimestampDateIst(item.responded_at)}`
+                                  : 'You marked this as not interested'}
+                              </span>
+                            )}
+
+                            {item.status === 'missed' && (
+                              <span
+                                className={`inline-flex items-center px-3 py-1 text-xs font-semibold border rounded-lg w-fit ${APPLICATION_STATUS_BADGE_CLASSES.amber}`}
+                              >
+                                Expired without an answer
+                              </span>
+                            )}
+
+                            {item.status === 'cancelled' && (
+                              <span
+                                className={`inline-flex items-center px-3 py-1 text-xs font-semibold border rounded-lg w-fit ${APPLICATION_STATUS_BADGE_CLASSES.grey}`}
+                              >
+                                Closed by the placement team
+                              </span>
+                            )}
+
+                            {item.status === 'open' && (
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold border rounded-lg w-fit ${APPLICATION_STATUS_BADGE_CLASSES.blue}`}
+                              >
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {formatHistoryOpenStatusBadge(
+                                    item.expires_at,
+                                    nowMs,
+                                  )}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Closed / Cancelled Note (only when interested AND cancelled) */}
+                        {item.status === 'interested' && item.cancelled && (
+                          <div
+                            role="note"
+                            className="px-3.5 py-2.5 bg-[#F5F8FB] border border-[#E3E9F0] rounded-lg flex items-center gap-2 text-xs text-[#5B6B7F]"
+                          >
+                            <Info className="w-3.5 h-3.5 text-[#5B6B7F] shrink-0" />
+                            <span>
+                              This opportunity has been closed by the placement
+                              team.
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Application Progress Line (only for interested rows) */}
+                        {isInterested && stageInfo && (
+                          <div
+                            aria-label={`Application progress: ${stageInfo.label}`}
+                            className="p-3.5 sm:p-4 bg-[#F5F8FB] border border-[#E3E9F0] rounded-xl"
+                          >
+                            {stageInfo.isRejected ? (
+                              <div className="flex items-center justify-between gap-2 max-w-md">
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="w-5 h-5 rounded-full bg-[#E3E9F0] text-[#5B6B7F] flex items-center justify-center">
+                                    <Check className="w-3 h-3 stroke-[2.5]" />
+                                  </span>
+                                  <span className="text-xs font-medium text-[#5B6B7F]">
+                                    Applied
+                                  </span>
+                                </div>
+                                <div className="flex-1 h-0.5 bg-[#D1DCE8]" />
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span className="w-5 h-5 rounded-full bg-[#E3E9F0] text-[#5B6B7F] flex items-center justify-center">
+                                    <Ban className="w-3 h-3" />
+                                  </span>
+                                  <span className="text-xs font-semibold text-[#5B6B7F]">
+                                    Not selected
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="overflow-x-auto">
+                                <ol className="flex items-start justify-between min-w-[500px] gap-1">
+                                  {APPLICATION_PROGRESS_STEPS.map(
+                                    (stepLabel, idx) => {
+                                      const isCompleted =
+                                        idx < stageInfo.stepIndex;
+                                      const isCurrent =
+                                        idx === stageInfo.stepIndex;
+                                      const isLast =
+                                        idx ===
+                                        APPLICATION_PROGRESS_STEPS.length - 1;
+
+                                      return (
+                                        <li
+                                          key={stepLabel}
+                                          className="flex-1 flex flex-col items-center relative"
+                                        >
+                                          {!isLast && (
+                                            <div
+                                              aria-hidden="true"
+                                              className={`absolute top-2.5 left-1/2 w-full h-0.5 ${
+                                                idx < stageInfo.stepIndex
+                                                  ? 'bg-[#0FA3A3]'
+                                                  : 'bg-[#E3E9F0] dark:bg-[#23304A]'
+                                              }`}
+                                            />
+                                          )}
+
+                                          <span
+                                            aria-current={
+                                              isCurrent ? 'step' : undefined
+                                            }
+                                            className={`relative z-10 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold transition-colors ${
+                                              isCompleted
+                                                ? 'bg-[#0FA3A3] text-white'
+                                                : isCurrent
+                                                  ? 'bg-[#0B1F3A] text-white ring-4 ring-[#0FA3A3]/25 dark:bg-[#0FA3A3] dark:text-[#081629]'
+                                                  : 'bg-white border-2 border-[#D1DCE8] text-[#8E9BAE] dark:bg-[#111A2C] dark:border-[#23304A]'
+                                            }`}
+                                          >
+                                            {isCompleted ? (
+                                              <Check className="w-3 h-3 stroke-[2.5]" />
+                                            ) : isCurrent ? (
+                                              <span className="w-1.5 h-1.5 rounded-full bg-current" />
+                                            ) : null}
+                                          </span>
+
+                                          <span
+                                            className={`mt-1.5 text-[11px] text-center leading-tight px-0.5 ${
+                                              isCurrent
+                                                ? 'font-bold text-[#0B1F3A] dark:text-[#2CC4C4]'
+                                                : isCompleted
+                                                  ? 'font-medium text-[#0B7C7C]'
+                                                  : 'font-normal text-[#8E9BAE]'
+                                            }`}
+                                          >
+                                            {stepLabel}
+                                          </span>
+                                        </li>
+                                      );
+                                    },
+                                  )}
+                                </ol>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Expandable Description (only when present & not missed/cancelled) */}
+                        {showDescription && (
+                          <div className="p-4 bg-[#F5F8FB] border border-[#E3E9F0] rounded-xl space-y-2">
+                            <div
+                              className={`text-xs sm:text-sm text-[#0F1B2D] whitespace-pre-wrap leading-relaxed ${
+                                hasLongDescription && !isExpanded
+                                  ? 'line-clamp-3'
+                                  : ''
+                              }`}
+                            >
+                              {item.description}
+                            </div>
+                            {hasLongDescription && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedDescIds((prev) => ({
+                                    ...prev,
+                                    [descKey]: !isExpanded,
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-[#0B7C7C] hover:text-[#0B8A8A]"
+                              >
+                                {isExpanded ? (
+                                  <>
+                                    <span>Show less</span>
+                                    <ChevronUp className="w-3.5 h-3.5" />
+                                  </>
+                                ) : (
+                                  <>
+                                    <span>Read full description</span>
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Footer Actions: View job description &/or Answer now for open rows */}
+                        {(showJdButton || item.status === 'open') && (
+                          <div className="pt-3 border-t border-[#E3E9F0] flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              {showJdButton && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewTarget({
+                                      storagePath: item.jd_path!,
+                                      bucketName: OPPORTUNITY_FILES_BUCKET,
+                                      title: `Job Description — ${item.company} (${item.job_title})`,
+                                    })
+                                  }
+                                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#0B1F3A] bg-white border border-[#E3E9F0] rounded-lg hover:bg-[#F5F8FB] transition-colors whitespace-nowrap"
+                                >
+                                  <Eye className="w-3.5 h-3.5 text-[#0FA3A3]" />
+                                  View job description
+                                </button>
+                              )}
+                            </div>
+
+                            {item.status === 'open' && (
+                              <button
+                                type="button"
+                                onClick={() => onChangeTab('open')}
+                                className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B1F3A] hover:bg-[#081629] rounded-lg transition-colors whitespace-nowrap"
+                              >
+                                <span>Answer now</span>
+                                <ArrowRight className="w-3.5 h-3.5 text-[#0FA3A3]" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

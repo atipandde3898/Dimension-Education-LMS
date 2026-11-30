@@ -51,6 +51,7 @@ export interface PlacementMember {
   full_name: string;
   email: string;
   active: boolean;
+  profile_id?: string | null;
 }
 
 export type TimetableStatusValue = 'not_set' | 'published' | 'opted_out';
@@ -315,6 +316,14 @@ export interface PendingPaymentWithCandidate extends Payment {
     | null;
 }
 
+export interface PaymentFinanceEmailStatus {
+  payment_id: string;
+  last_requested_at: string | null;
+  last_sent_at: string | null;
+  waiting: boolean;
+  last_error: string | null;
+}
+
 export interface TimetableSlot {
   id: string;
   batch_id: string;
@@ -500,6 +509,32 @@ export interface CandidateApplication {
   pipeline_stage: OpportunityPipelineStage | null;
   stage_updated_at: string | null;
   cancelled: boolean;
+}
+
+export type CandidateOpportunityHistoryStatus =
+  | 'open'
+  | 'interested'
+  | 'not_interested'
+  | 'missed'
+  | 'cancelled';
+
+export interface CandidateOpportunityHistoryItem {
+  recipient_id: string;
+  opportunity_id: string;
+  company: string;
+  job_title: string;
+  description: string | null;
+  jd_path: string | null;
+  package_min_lakhs: number | null;
+  package_max_lakhs: number | null;
+  sent_at: string;
+  expires_at: string;
+  response: OpportunityResponseChoice | null;
+  responded_at: string | null;
+  pipeline_stage: OpportunityPipelineStage | null;
+  stage_updated_at: string | null;
+  cancelled: boolean;
+  status: CandidateOpportunityHistoryStatus;
 }
 
 export type OpportunityResponseChoice = 'interested' | 'not_interested';
