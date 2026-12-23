@@ -7,9 +7,11 @@ import {
   ClipboardCheck,
   Clock,
   IndianRupee,
+  ListChecks,
   X,
 } from 'lucide-react';
 import type {
+  BatchTopic,
   CandidateCv,
   CandidateDocument,
   CandidateEducation,
@@ -23,6 +25,7 @@ import type {
 } from '../../types/database';
 import {
   computeCandidateHistorySummary,
+  computeTopicsProgress,
   findNextDueInstallment,
   formatCandidateClosingCountdown,
   formatCandidateStatusLabel,
@@ -48,9 +51,11 @@ interface CandidateHomeViewProps {
   unansweredOpportunitiesCount?: number;
   soonestOpportunity?: CandidateOpportunity | null;
   opportunityHistory?: CandidateOpportunityHistoryItem[];
+  batchTopics?: BatchTopic[];
   onGoToOnboarding: () => void;
   onGoToOpportunities?: () => void;
   onGoToHistory?: () => void;
+  onGoToTopics?: () => void;
   onGoToFees: () => void;
 }
 
@@ -67,11 +72,14 @@ export function CandidateHomeView({
   unansweredOpportunitiesCount = 0,
   soonestOpportunity = null,
   opportunityHistory = [],
+  batchTopics = [],
   onGoToOnboarding,
   onGoToOpportunities,
   onGoToHistory,
+  onGoToTopics,
   onGoToFees,
 }: CandidateHomeViewProps) {
+  const topicsProgress = computeTopicsProgress(batchTopics);
   const historySummary = computeCandidateHistorySummary(opportunityHistory);
   const latestApplicationUpdate =
     getMostRecentUpdatedHistoryApplication(opportunityHistory);
@@ -367,6 +375,40 @@ export function CandidateHomeView({
             className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#0B1F3A] bg-white border border-[#E3E9F0] hover:bg-[#F5F8FB] rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-center"
           >
             View history
+            <ArrowRight className="w-4 h-4 text-[#0FA3A3]" />
+          </button>
+        </section>
+      )}
+
+      {/* Course progress summary card (shown only when topics exist) */}
+      {topicsProgress.total > 0 && onGoToTopics && (
+        <section
+          aria-label="Course progress"
+          className="p-5 sm:p-6 bg-white border border-[#E3E9F0] rounded-xl shadow-soft flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-4 min-w-0 flex-1">
+            <div className="w-11 h-11 rounded-xl bg-[#E6F6F6] text-[#0B7C7C] flex items-center justify-center shrink-0">
+              <ListChecks className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 flex-1 space-y-2">
+              <h2 className="text-base sm:text-lg font-bold font-display text-[#0B1F3A] tabular-nums">
+                Course progress: {topicsProgress.completed} of {topicsProgress.total} topics
+              </h2>
+              <div className="w-full max-w-md bg-[#E6F6F6] rounded-full h-2 overflow-hidden">
+                <div
+                  className="bg-[#0FA3A3] h-2 rounded-full transition-all duration-300"
+                  style={{ width: `${topicsProgress.percent}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onGoToTopics}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#0B1F3A] bg-white border border-[#E3E9F0] hover:bg-[#F5F8FB] rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-center"
+          >
+            View topics
             <ArrowRight className="w-4 h-4 text-[#0FA3A3]" />
           </button>
         </section>

@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Eye,
+  Link2,
   Mail,
   RefreshCw,
   Search,
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type {
+  InstallmentStatus,
   PaymentFinanceEmailStatus,
   PendingPaymentWithCandidate,
   SortDirection,
@@ -19,6 +21,7 @@ import type {
 import {
   type AdminPaymentsTab,
   buildAdminPaymentDecisionPayload,
+  canAdminLinkPayment,
   extractJoinedCandidate,
   filterAndSortRows,
   formatDate,
@@ -29,6 +32,7 @@ import {
   hasPaymentBeenEmailedToFinance,
   isFinanceEmailSendDisabled,
   sanitizeStoredAdminPaymentsTab,
+  shouldWarnUnlinkedPaymentConfirm,
   sortConfirmedPaymentsNewestFirst,
 } from '../../utils/domain';
 import { readSessionDraft, writeSessionDraft } from '../../utils/formDraft';
@@ -37,9 +41,14 @@ import { DocumentPreviewModal } from '../ui/DocumentWidgets';
 import {
   PaymentFinanceEmailBadge,
   PaymentStatusBadge,
+  UnlinkedBadge,
 } from '../ui/FeeWidgets';
 import { EmptyState, ErrorState, TableSkeleton } from '../ui/States';
 import { EmailFinanceModal, type EmailFinanceTarget } from './EmailFinanceModal';
+import {
+  LinkInstallmentModal,
+  UnlinkedConfirmWarningModal,
+} from './LinkInstallmentModal';
 
 interface PaymentsViewProps {
   adminUserId: string;
@@ -94,6 +103,9 @@ export function PaymentsView({
   const [financeEmailByPaymentId, setFinanceEmailByPaymentId] = useState<
     Record<string, PaymentFinanceEmailStatus>
   >({});
+  const [installmentsByCandidateId, setInstallmentsByCandidateId] = useState<
+    Record<string, InstallmentStatus[]>
+  >({});
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -124,6 +136,10 @@ export function PaymentsView({
     useState<SortDirection>('desc');
 
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [linkTarget, setLinkTarget] =
+    useState<PendingPaymentWithCandidate | null>(null);
+  const [unlinkedConfirmTarget, setUnlinkedConfirmTarget] =
+    useState<PendingPaymentWithCandidate | null>(null);
   const [previewPayment, setPreviewPayment] =
     useState<PendingPaymentWithCandidate | null>(null);
   const [rejectTarget, setRejectTarget] =
@@ -195,26 +211,60 @@ export function PaymentsView({
     setPendingRows(loadedPending);
     setConfirmedRows(loadedConfirmed);
 
-    if (loadedConfirmed.length > 0) {
-      const confirmedIds = loadedConfirmed.map((r) => r.id);
-      const { data: emailData, error: emailErr } = await client
-        .from('v_payment_finance_email')
-        .select(
-          'payment_id, last_requested_at, last_sent_at, waiting, last_error',
-        )
-        .in('payment_id', confirmedIds);
+    const candidateIds = Array.from(
+      new Set([
+        ...loadedPending.map((r) => r.candidate_id),
+        ...loadedConfirmed.map((r) => r.candidate_id),
+      ]),
+    );
 
-      if (emailErr) {
-        setFinanceEmailLoadError(formatDbError(emailErr));
+    const confirmedIds = loadedConfirmed.map((r) => r.id);
+
+    const [emailRes, instRes] = await Promise.all([
+      confirmedIds.length > 0
+        ? client
+            .from('v_payment_finance_email')
+            .select(
+              'payment_id, last_requested_at, last_sent_at, waiting, last_error',
+            )
+            .in('payment_id', confirmedIds)
+        : Promise.resolve({ data: [], error: null }),
+      candidateIds.length > 0
+        ? client
+            .from('v_installment_status')
+            .select(
+              'id, candidate_id, seq, due_date, amount, paid, state, pending_amount',
+            )
+            .in('candidate_id', candidateIds)
+            .order('seq', { ascending: true })
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    if (confirmedIds.length > 0) {
+      if (emailRes.error) {
+        setFinanceEmailLoadError(formatDbError(emailRes.error));
       } else {
         const nextMap: Record<string, PaymentFinanceEmailStatus> = {};
-        for (const row of (emailData as PaymentFinanceEmailStatus[]) ?? []) {
+        for (const row of (emailRes.data as PaymentFinanceEmailStatus[]) ?? []) {
           nextMap[row.payment_id] = row;
         }
         setFinanceEmailByPaymentId(nextMap);
       }
     } else {
       setFinanceEmailByPaymentId({});
+    }
+
+    if (!instRes.error && instRes.data) {
+      const grouped: Record<string, InstallmentStatus[]> = {};
+      for (const inst of instRes.data as InstallmentStatus[]) {
+        if (!grouped[inst.candidate_id]) {
+          grouped[inst.candidate_id] = [];
+        }
+        grouped[inst.candidate_id].push(inst);
+      }
+      setInstallmentsByCandidateId(grouped);
+    } else if (candidateIds.length === 0) {
+      setInstallmentsByCandidateId({});
     }
 
     setLoading(false);
@@ -336,7 +386,7 @@ export function PaymentsView({
     confirmedSortDirection,
   ]);
 
-  const handleConfirm = async (payment: PendingPaymentWithCandidate) => {
+  const executeConfirm = async (payment: PendingPaymentWithCandidate) => {
     const client = supabase;
     if (!client) return;
 
@@ -350,6 +400,7 @@ export function PaymentsView({
       .eq('id', payment.id);
 
     setConfirmingId(null);
+    setUnlinkedConfirmTarget(null);
 
     if (updateErr) {
       setActionFeedback({
@@ -374,6 +425,16 @@ export function PaymentsView({
     });
 
     await loadPayments(false);
+  };
+
+  const handleConfirm = async (payment: PendingPaymentWithCandidate) => {
+    const candInstallments =
+      installmentsByCandidateId[payment.candidate_id] ?? [];
+    if (shouldWarnUnlinkedPaymentConfirm(payment, candInstallments.length)) {
+      setUnlinkedConfirmTarget(payment);
+      return;
+    }
+    await executeConfirm(payment);
   };
 
   const handleConfirmReject = async () => {
@@ -686,6 +747,7 @@ export function PaymentsView({
                           {renderPendingSortIcon('created_at')}
                         </button>
                       </th>
+                      <th className="py-3 px-4">Installment</th>
                       <th className="py-3 px-4">Status</th>
                       <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
@@ -694,6 +756,11 @@ export function PaymentsView({
                     {visiblePendingRows.map((pay) => {
                       const cand = extractJoinedCandidate(pay);
                       const isConfirming = confirmingId === pay.id;
+                      const candInsts =
+                        installmentsByCandidateId[pay.candidate_id] ?? [];
+                      const linkedInst = pay.installment_id
+                        ? candInsts.find((i) => i.id === pay.installment_id)
+                        : undefined;
 
                       return (
                         <tr
@@ -729,6 +796,31 @@ export function PaymentsView({
                           </td>
                           <td className="py-3.5 px-4 font-mono text-xs text-slate-500 tabular-nums whitespace-nowrap">
                             {formatDateTime(pay.created_at)}
+                          </td>
+                          <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                            {linkedInst ? (
+                              <span className="font-mono font-medium text-slate-800 tabular-nums">
+                                Installment #{linkedInst.seq}
+                              </span>
+                            ) : pay.installment_id ? (
+                              <span className="text-slate-600">
+                                Linked installment
+                              </span>
+                            ) : (
+                              <div className="flex flex-col items-start gap-1">
+                                <UnlinkedBadge />
+                                {canAdminLinkPayment(pay.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setLinkTarget(pay)}
+                                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline"
+                                  >
+                                    <Link2 className="w-3 h-3" />
+                                    Link to installment
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3.5 px-4 whitespace-nowrap">
                             <PaymentStatusBadge status={pay.status} />
@@ -780,6 +872,11 @@ export function PaymentsView({
                 {visiblePendingRows.map((pay) => {
                   const cand = extractJoinedCandidate(pay);
                   const isConfirming = confirmingId === pay.id;
+                  const candInsts =
+                    installmentsByCandidateId[pay.candidate_id] ?? [];
+                  const linkedInst = pay.installment_id
+                    ? candInsts.find((i) => i.id === pay.installment_id)
+                    : undefined;
 
                   return (
                     <div key={pay.id} className="p-4 space-y-3">
@@ -810,6 +907,30 @@ export function PaymentsView({
                         <span className="font-mono text-slate-700 tabular-nums">
                           ID: {pay.reference || '—'}
                         </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {linkedInst ? (
+                          <span className="font-mono font-medium text-slate-800 tabular-nums">
+                            Installment #{linkedInst.seq}
+                          </span>
+                        ) : pay.installment_id ? (
+                          <span className="text-slate-600">Linked installment</span>
+                        ) : (
+                          <>
+                            <UnlinkedBadge />
+                            {canAdminLinkPayment(pay.status) && (
+                              <button
+                                type="button"
+                                onClick={() => setLinkTarget(pay)}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline"
+                              >
+                                <Link2 className="w-3 h-3" />
+                                Link to installment
+                              </button>
+                            )}
+                          </>
+                        )}
                       </div>
 
                       <div className="grid grid-cols-3 gap-2 pt-1">
@@ -919,6 +1040,7 @@ export function PaymentsView({
                           {renderConfirmedSortIcon('reference')}
                         </button>
                       </th>
+                      <th className="py-3 px-4">Installment</th>
                       <th className="py-3 px-4">
                         <button
                           type="button"
@@ -940,6 +1062,11 @@ export function PaymentsView({
                         hasPaymentBeenEmailedToFinance(emailStatus);
                       const sendDisabled =
                         isFinanceEmailSendDisabled(emailStatus);
+                      const candInsts =
+                        installmentsByCandidateId[pay.candidate_id] ?? [];
+                      const linkedInst = pay.installment_id
+                        ? candInsts.find((i) => i.id === pay.installment_id)
+                        : undefined;
 
                       return (
                         <tr
@@ -972,6 +1099,31 @@ export function PaymentsView({
                           </td>
                           <td className="py-3.5 px-4 font-mono text-xs text-slate-700 tabular-nums">
                             {pay.reference || '—'}
+                          </td>
+                          <td className="py-3.5 px-4 text-xs whitespace-nowrap">
+                            {linkedInst ? (
+                              <span className="font-mono font-medium text-slate-800 tabular-nums">
+                                Installment #{linkedInst.seq}
+                              </span>
+                            ) : pay.installment_id ? (
+                              <span className="text-slate-600">
+                                Linked installment
+                              </span>
+                            ) : (
+                              <div className="flex flex-col items-start gap-1">
+                                <UnlinkedBadge />
+                                {canAdminLinkPayment(pay.status) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setLinkTarget(pay)}
+                                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline"
+                                  >
+                                    <Link2 className="w-3 h-3" />
+                                    Link to installment
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3.5 px-4 max-w-xs">
                             <PaymentFinanceEmailBadge status={emailStatus} />
@@ -1019,6 +1171,11 @@ export function PaymentsView({
                   const alreadyEmailed =
                     hasPaymentBeenEmailedToFinance(emailStatus);
                   const sendDisabled = isFinanceEmailSendDisabled(emailStatus);
+                  const candInsts =
+                    installmentsByCandidateId[pay.candidate_id] ?? [];
+                  const linkedInst = pay.installment_id
+                    ? candInsts.find((i) => i.id === pay.installment_id)
+                    : undefined;
 
                   return (
                     <div key={pay.id} className="p-4 space-y-3">
@@ -1049,6 +1206,30 @@ export function PaymentsView({
                         <span className="font-mono text-slate-700 tabular-nums">
                           ID: {pay.reference || '—'}
                         </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {linkedInst ? (
+                          <span className="font-mono font-medium text-slate-800 tabular-nums">
+                            Installment #{linkedInst.seq}
+                          </span>
+                        ) : pay.installment_id ? (
+                          <span className="text-slate-600">Linked installment</span>
+                        ) : (
+                          <>
+                            <UnlinkedBadge />
+                            {canAdminLinkPayment(pay.status) && (
+                              <button
+                                type="button"
+                                onClick={() => setLinkTarget(pay)}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline"
+                              >
+                                <Link2 className="w-3 h-3" />
+                                Link to installment
+                              </button>
+                            )}
+                          </>
+                        )}
                       </div>
 
                       {emailStatus && (
@@ -1160,6 +1341,61 @@ export function PaymentsView({
           setActionFeedback({ type: 'success', message });
           setToast({ message, emailTarget: null });
           await loadPayments(false);
+        }}
+      />
+
+      {/* Link Unlinked Payment to Installment Modal */}
+      <LinkInstallmentModal
+        open={Boolean(linkTarget)}
+        payment={linkTarget}
+        candidateLabel={(() => {
+          if (!linkTarget) return undefined;
+          const cand = extractJoinedCandidate(linkTarget);
+          return cand ? `${cand.full_name} (${cand.candidate_code})` : undefined;
+        })()}
+        installments={
+          linkTarget
+            ? installmentsByCandidateId[linkTarget.candidate_id] ?? []
+            : []
+        }
+        onClose={() => setLinkTarget(null)}
+        onLinked={async (seq) => {
+          const targetAmt = linkTarget?.amount ?? 0;
+          const cand = linkTarget ? extractJoinedCandidate(linkTarget) : null;
+          setLinkTarget(null);
+          setActionFeedback({
+            type: 'success',
+            message: `Linked payment of ${formatInr(targetAmt)}${
+              cand ? ` for ${cand.full_name} (${cand.candidate_code})` : ''
+            } to Installment #${seq}.`,
+          });
+          await loadPayments(false);
+        }}
+      />
+
+      {/* Warning when confirming an unlinked payment if candidate has installments */}
+      <UnlinkedConfirmWarningModal
+        open={Boolean(unlinkedConfirmTarget)}
+        payment={unlinkedConfirmTarget}
+        candidateLabel={(() => {
+          if (!unlinkedConfirmTarget) return undefined;
+          const cand = extractJoinedCandidate(unlinkedConfirmTarget);
+          return cand ? `${cand.full_name} (${cand.candidate_code})` : undefined;
+        })()}
+        confirming={
+          Boolean(unlinkedConfirmTarget) &&
+          confirmingId === unlinkedConfirmTarget?.id
+        }
+        onClose={() => setUnlinkedConfirmTarget(null)}
+        onLinkNow={() => {
+          if (!unlinkedConfirmTarget) return;
+          const target = unlinkedConfirmTarget;
+          setUnlinkedConfirmTarget(null);
+          setLinkTarget(target);
+        }}
+        onConfirmAnyway={() => {
+          if (!unlinkedConfirmTarget) return;
+          void executeConfirm(unlinkedConfirmTarget);
         }}
       />
 

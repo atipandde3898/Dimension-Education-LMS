@@ -1,6 +1,7 @@
 import type {
   Batch,
   BatchSme,
+  BatchTopic,
   Candidate,
   CandidateApplication,
   CandidateCv,
@@ -22,12 +23,14 @@ import type {
   InstallmentStateValue,
   InstallmentStatus,
   Module,
+  ModuleTopic,
   Opportunity,
   OpportunityPipelineStage,
   OpportunityResponse,
   OpportunityResponseState,
   Payment,
   PaymentFinanceEmailStatus,
+  PaymentStatusValue,
   PendingDocumentWithCandidate,
   PendingPaymentWithCandidate,
   PlacementHandover,
@@ -40,6 +43,7 @@ import type {
   TicketMessage,
   TicketOverview,
   TicketStatus,
+  TopicEmailStatus,
 } from '../types/database';
 
 export interface EnvValidationResult {
@@ -194,6 +198,9 @@ export function formatDbError(error: unknown): string {
       }
       if (details.includes('name') || message.includes('name')) {
         return 'A record with this name already exists.';
+      }
+      if (details.includes('title') || message.includes('module_topics')) {
+        return 'A topic with this title already exists in this module.';
       }
       if (details.includes('batch_smes') || details.includes('sme_id')) {
         return 'This SME is already assigned to the batch.';
@@ -938,14 +945,31 @@ export function resolveDocumentExtension(
   return null;
 }
 
+export function sanitizeDocumentFilename(
+  rawName: string,
+  ext: 'pdf' | 'jpg' | 'png',
+  fallbackBase = 'document',
+): string {
+  const withoutExt = rawName.trim().replace(/\.[a-z0-9]+$/i, '');
+  const cleanedBase = withoutExt
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 60);
+  const base = cleanedBase || fallbackBase;
+  return `${base}.${ext}`;
+}
+
 /**
- * Validates file type (pdf, jpg, png; profile_photo: jpg, png only) and size (max 5 MB) and builds storage path:
- * `<candidate_id>/<doc_type>/<doc_type>.<ext>`
+ * Validates file type (pdf, jpg, png; profile_photo: jpg, png only) and size (max 5 MB) and builds unique storage path:
+ * - profile_photo: `<candidate_id>/profile_photo/<timestamp>-profile.jpg`
+ * - other docs: `<candidate_id>/<doc_type>/<timestamp>-<filename>`
  */
 export function validateAndBuildDocUpload(
   candidateId: string,
   docType: DocTypeValue,
   file: { name: string; size: number; type?: string },
+  timestampMs = Date.now(),
 ):
   | { ok: true; storagePath: string; ext: 'pdf' | 'jpg' | 'png' }
   | { ok: false; error: string } {
@@ -978,15 +1002,25 @@ export function validateAndBuildDocUpload(
       error: 'Profile photo must be a JPG or PNG image (PDF is not accepted).',
     };
   }
+
+  if (docType === 'profile_photo') {
+    return {
+      ok: true,
+      ext,
+      storagePath: `${trimmedCandidateId}/profile_photo/${timestampMs}-profile.jpg`,
+    };
+  }
+
+  const safeFilename = sanitizeDocumentFilename(file.name, ext, docType);
   return {
     ok: true,
     ext,
-    storagePath: `${trimmedCandidateId}/${docType}/${docType}.${ext}`,
+    storagePath: `${trimmedCandidateId}/${docType}/${timestampMs}-${safeFilename}`,
   };
 }
 
 /**
- * Builds candidate `documents` upsert payload. Always sets status = 'pending'.
+ * Builds candidate `documents` upsert payload. Always sets status = 'pending' and clears review_note.
  */
 export function buildCandidateDocUpsertPayload(
   candidateId: string,
@@ -999,6 +1033,7 @@ export function buildCandidateDocUpsertPayload(
     doc_type: docType,
     storage_path: storagePath,
     status: 'pending' as const,
+    review_note: null,
     uploaded_at: nowIso,
   };
 }
@@ -1404,18 +1439,102 @@ export interface CandidatePaymentInsertPayload {
   status: 'pending';
 }
 
+export interface CandidatePaymentPayloadOptions {
+  hasAnyInstallments?: boolean;
+  payableInstallments?: ReadonlyArray<Pick<InstallmentStatus, 'id'>>;
+}
+
+/**
+ * Returns installments whose state is not 'paid' and not 'submitted', sorted by seq ascending.
+ */
+export function filterPayableInstallments(
+  installments: ReadonlyArray<InstallmentStatus>,
+): InstallmentStatus[] {
+  return [...installments]
+    .filter((inst) => inst.state !== 'paid' && inst.state !== 'submitted')
+    .sort((a, b) => Number(a.seq) - Number(b.seq));
+}
+
+/**
+ * Computes pre-filled payment amount for an installment: max(0, amount - paid - pending_amount).
+ */
+export function computeInstallmentRemainingAmount(
+  inst: Pick<InstallmentStatus, 'amount' | 'paid' | 'pending_amount'>,
+): number {
+  const raw =
+    Number(inst.amount || 0) -
+    Number(inst.paid || 0) -
+    Number(inst.pending_amount || 0);
+  return Math.max(0, Math.round(raw * 100) / 100);
+}
+
+/**
+ * Formats an installment state code into a concise label for admin dropdowns.
+ */
+export function formatInstallmentStateLabel(
+  state: InstallmentStateValue | null | undefined,
+): string {
+  switch (state) {
+    case 'paid':
+      return 'Paid';
+    case 'submitted':
+      return 'Awaiting confirmation';
+    case 'overdue':
+      return 'Overdue';
+    case 'due_today':
+      return 'Due today';
+    case 'due_soon':
+      return 'Due soon';
+    case 'upcoming':
+    default:
+      return 'Upcoming';
+  }
+}
+
 /**
  * Builds insert payload for candidate payment submission.
  * Always sets status = 'pending' and never sends confirmed_by or confirmed_at.
  */
 export function buildCandidatePaymentInsertPayload(
   input: CandidatePaymentCreateInput,
+  options?: CandidatePaymentPayloadOptions,
 ):
   | { ok: true; payload: CandidatePaymentInsertPayload }
   | { ok: false; error: string } {
   const candidateId = input.candidate_id.trim();
   if (!candidateId) {
     return { ok: false, error: 'Candidate identifier is missing.' };
+  }
+
+  const installmentId = (input.installment_id ?? '').trim() || null;
+
+  if (options?.hasAnyInstallments) {
+    if (
+      options.payableInstallments &&
+      options.payableInstallments.length === 0
+    ) {
+      return {
+        ok: false,
+        error:
+          'All scheduled installments are already paid or awaiting confirmation.',
+      };
+    }
+    if (!installmentId) {
+      return {
+        ok: false,
+        error: 'Please select an installment to submit payment.',
+      };
+    }
+    if (
+      options.payableInstallments &&
+      !options.payableInstallments.some((inst) => inst.id === installmentId)
+    ) {
+      return {
+        ok: false,
+        error:
+          'The selected installment is no longer available. Please choose another installment.',
+      };
+    }
   }
 
   const amountNum = Number(String(input.amount ?? '').trim());
@@ -1440,8 +1559,6 @@ export function buildCandidatePaymentInsertPayload(
   if (!proofPath) {
     return { ok: false, error: 'Payment proof file is required.' };
   }
-
-  const installmentId = (input.installment_id ?? '').trim() || null;
 
   return {
     ok: true,
@@ -1470,6 +1587,54 @@ export function buildAdminPaymentDecisionPayload(
     status: decision,
     confirmed_by: adminUserId,
     confirmed_at: nowIso,
+  };
+}
+
+/**
+ * Admin can link unlinked pending or confirmed payments to an installment.
+ */
+export function canAdminLinkPayment(status: PaymentStatusValue): boolean {
+  return status === 'pending' || status === 'confirmed';
+}
+
+/**
+ * Admin sees a warning before confirming an unlinked payment when the candidate has installments.
+ */
+export function shouldWarnUnlinkedPaymentConfirm(
+  payment: Pick<Payment, 'installment_id'>,
+  candidateInstallmentCount: number,
+): boolean {
+  return !payment.installment_id && candidateInstallmentCount > 0;
+}
+
+/**
+ * Builds the strict update payload for linking a payment to an installment.
+ * Never sets amount, status, confirmed_by, or confirmed_at.
+ */
+export function buildAdminLinkInstallmentPayload(
+  installmentId: string,
+  validInstallmentIds?: ReadonlyArray<string>,
+):
+  | { ok: true; payload: { installment_id: string } }
+  | { ok: false; error: string } {
+  const trimmed = (installmentId ?? '').trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: 'Please select an installment to link this payment to.',
+    };
+  }
+  if (validInstallmentIds && !validInstallmentIds.includes(trimmed)) {
+    return {
+      ok: false,
+      error: 'Selected installment does not belong to this candidate.',
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      installment_id: trimmed,
+    },
   };
 }
 
@@ -1731,6 +1896,7 @@ export interface SessionInput {
   session_date: string;
   duration_minutes: number | string;
   topic: string;
+  batch_topic_id?: string | null;
 }
 
 export interface SessionWritePayload {
@@ -1739,6 +1905,7 @@ export interface SessionWritePayload {
   session_date: string;
   duration_minutes: number;
   topic: string;
+  batch_topic_id?: string;
 }
 
 export function buildSessionPayload(
@@ -1780,15 +1947,21 @@ export function buildSessionPayload(
     return { ok: false, error: 'Please enter the topic taught in this session.' };
   }
 
+  const batchTopicId = (input.batch_topic_id ?? '').trim();
+  const payload: SessionWritePayload = {
+    batch_id: trimmedBatchId,
+    sme_id: trimmedSmeId,
+    session_date: sessionDate,
+    duration_minutes: durationNum,
+    topic,
+  };
+  if (batchTopicId) {
+    payload.batch_topic_id = batchTopicId;
+  }
+
   return {
     ok: true,
-    payload: {
-      batch_id: trimmedBatchId,
-      sme_id: trimmedSmeId,
-      session_date: sessionDate,
-      duration_minutes: durationNum,
-      topic,
-    },
+    payload,
   };
 }
 
@@ -4476,6 +4649,7 @@ const CANDIDATE_SECTION_VALUES = [
   'opportunities',
   'fees',
   'timetable',
+  'topics',
   'tickets',
   'profile',
 ] as const;
@@ -4557,7 +4731,12 @@ export function sanitizeStoredCounsellorSection(
     : null;
 }
 
-const SME_BATCH_TAB_VALUES = ['candidates', 'timetable', 'sessions'] as const;
+const SME_BATCH_TAB_VALUES = [
+  'candidates',
+  'timetable',
+  'sessions',
+  'topics',
+] as const;
 export type ValidSmeBatchTab = (typeof SME_BATCH_TAB_VALUES)[number];
 
 export function sanitizeStoredSmeBatchTab(
@@ -4752,4 +4931,161 @@ export function buildFinanceEmailPreviewModel(input: {
       ? 'Proof file: attached'
       : 'No proof file',
   };
+}
+
+export const MODULE_TOPIC_TITLE_MIN_LENGTH = 2;
+export const MODULE_TOPIC_TITLE_MAX_LENGTH = 200;
+
+export function validateModuleTopicTitle(
+  rawTitle: string,
+  existingTopics: Array<Pick<ModuleTopic, 'id' | 'title'>>,
+  excludeTopicId?: string | null,
+): { ok: true; title: string } | { ok: false; error: string } {
+  const title = rawTitle.trim();
+  if (
+    title.length < MODULE_TOPIC_TITLE_MIN_LENGTH ||
+    title.length > MODULE_TOPIC_TITLE_MAX_LENGTH
+  ) {
+    return {
+      ok: false,
+      error: `Topic title must be between ${MODULE_TOPIC_TITLE_MIN_LENGTH} and ${MODULE_TOPIC_TITLE_MAX_LENGTH} characters.`,
+    };
+  }
+  const lower = title.toLowerCase();
+  const duplicate = existingTopics.some(
+    (t) =>
+      t.id !== excludeTopicId &&
+      (t.title ?? '').trim().toLowerCase() === lower,
+  );
+  if (duplicate) {
+    return {
+      ok: false,
+      error: 'A topic with this title already exists in this module.',
+    };
+  }
+  return { ok: true, title };
+}
+
+export function sortModuleTopics<
+  TTopic extends Pick<ModuleTopic, 'id' | 'position' | 'created_at'>,
+>(topics: ReadonlyArray<TTopic>): TTopic[] {
+  return [...topics].sort((a, b) => {
+    const posDiff = Number(a.position ?? 0) - Number(b.position ?? 0);
+    if (posDiff !== 0) return posDiff;
+    const createdCmp = (a.created_at ?? '').localeCompare(b.created_at ?? '');
+    if (createdCmp !== 0) return createdCmp;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+export function getNextModuleTopicPosition(
+  topics: ReadonlyArray<Pick<ModuleTopic, 'position'>>,
+): number {
+  if (topics.length === 0) return 10;
+  const maxPos = topics.reduce(
+    (max, t) => Math.max(max, Number(t.position) || 0),
+    0,
+  );
+  const byCount = (topics.length + 1) * 10;
+  return Math.max(maxPos + 10, byCount);
+}
+
+export function reorderModuleTopicsWithPositions<
+  TTopic extends Pick<ModuleTopic, 'id' | 'position' | 'created_at'>,
+>(
+  topics: ReadonlyArray<TTopic>,
+  topicId: string,
+  direction: 'up' | 'down',
+): {
+  changed: boolean;
+  ordered: TTopic[];
+  updates: Array<{ id: string; position: number }>;
+} {
+  const ordered = sortModuleTopics(topics);
+  const idx = ordered.findIndex((t) => t.id === topicId);
+  if (idx === -1) {
+    return { changed: false, ordered, updates: [] };
+  }
+  const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+  if (targetIdx < 0 || targetIdx >= ordered.length) {
+    return { changed: false, ordered, updates: [] };
+  }
+
+  const swapped = [...ordered];
+  const current = swapped[idx];
+  swapped[idx] = swapped[targetIdx];
+  swapped[targetIdx] = current;
+
+  const updates: Array<{ id: string; position: number }> = [];
+  const renumbered = swapped.map((t, index) => {
+    const nextPosition = (index + 1) * 10;
+    if (t.position !== nextPosition) {
+      updates.push({ id: t.id, position: nextPosition });
+    }
+    return {
+      ...t,
+      position: nextPosition,
+    };
+  });
+
+  return {
+    changed: updates.length > 0,
+    ordered: renumbered,
+    updates,
+  };
+}
+
+export function sortBatchTopics<
+  TTopic extends Pick<BatchTopic, 'id' | 'position'>,
+>(topics: ReadonlyArray<TTopic>): TTopic[] {
+  return [...topics].sort((a, b) => {
+    const posDiff = Number(a.position ?? 0) - Number(b.position ?? 0);
+    if (posDiff !== 0) return posDiff;
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+
+export function computeTopicsProgress(
+  topics: ReadonlyArray<Pick<BatchTopic, 'status'>>,
+): { completed: number; total: number; percent: number } {
+  const total = topics.length;
+  if (total === 0) {
+    return { completed: 0, total: 0, percent: 0 };
+  }
+  const completed = topics.filter((t) => t.status === 'completed').length;
+  const percent = Math.round((completed / total) * 100);
+  return { completed, total, percent };
+}
+
+export function filterPendingBatchTopics<TTopic extends BatchTopic>(
+  topics: ReadonlyArray<TTopic>,
+): TTopic[] {
+  return sortBatchTopics(topics).filter((t) => t.status === 'pending');
+}
+
+export function normalizeTopicEmailStatus(
+  raw: unknown,
+): TopicEmailStatus {
+  const row = Array.isArray(raw) ? raw[0] : raw;
+  if (!row || typeof row !== 'object') {
+    return { total: 0, sent: 0, waiting: 0 };
+  }
+  const obj = row as Partial<Record<keyof TopicEmailStatus, unknown>>;
+  return {
+    total: Math.max(0, Number(obj.total ?? 0) || 0),
+    sent: Math.max(0, Number(obj.sent ?? 0) || 0),
+    waiting: Math.max(0, Number(obj.waiting ?? 0) || 0),
+  };
+}
+
+export function getAutoFilledSessionTopicText(
+  currentText: string,
+  selectedTopicId: string,
+  topics: ReadonlyArray<Pick<BatchTopic, 'id' | 'title'>>,
+): string {
+  if (currentText.trim().length > 0 || !selectedTopicId) {
+    return currentText;
+  }
+  const matched = topics.find((t) => t.id === selectedTopicId);
+  return matched ? matched.title : currentText;
 }

@@ -72,8 +72,6 @@ export function ApplyWithCvModal({
         return;
       }
 
-      const oldStoragePath = uploadedCvMeta?.storagePath ?? cv?.storage_path ?? null;
-
       // 1. Upload new CV to candidate-docs/<candidate_id>/cv/<timestamp>-<filename>
       const { error: uploadErr } = await client.storage
         .from(CANDIDATE_DOCS_BUCKET)
@@ -112,17 +110,6 @@ export function ApplyWithCvModal({
         if (insertErr) {
           setError(formatUploadError(insertErr));
           return;
-        }
-      }
-
-      // 3. Delete old CV file from storage (ignore errors if delete fails)
-      if (oldStoragePath && oldStoragePath !== validation.storagePath) {
-        try {
-          await client.storage
-            .from(CANDIDATE_DOCS_BUCKET)
-            .remove([oldStoragePath]);
-        } catch {
-          // Ignore failed cleanup delete
         }
       }
 

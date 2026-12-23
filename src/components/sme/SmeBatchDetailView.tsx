@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  CheckCircle2,
   Info,
   Pencil,
   Plus,
@@ -11,6 +12,7 @@ import {
 import { supabase } from '../../lib/supabase';
 import type {
   Batch,
+  BatchTopic,
   ClassSession,
   Module,
   SmeBatchCandidate,
@@ -20,17 +22,22 @@ import type {
 import {
   buildSessionPayload,
   buildTimetableSlotPayload,
+  computeTopicsProgress,
   DAYS_OF_WEEK,
   filterAndSortRows,
+  filterPendingBatchTopics,
   formatCandidateStatusLabel,
   formatDate,
   formatDbError,
   formatDurationMinutes,
+  formatTicketDateTime,
   formatTimeRange12h,
+  getAutoFilledSessionTopicText,
   getDayOfWeekLabel,
   normalizeTimeInput,
   normalizeTimetableStatus,
   sanitizeStoredSmeBatchTab,
+  sortBatchTopics,
   sortSessionsNewestFirst,
 } from '../../utils/domain';
 import {
@@ -51,7 +58,7 @@ import {
   WeeklyTimetableList,
 } from '../ui/TimetableWidgets';
 
-type SmeBatchTab = 'candidates' | 'timetable' | 'sessions';
+type SmeBatchTab = 'candidates' | 'timetable' | 'sessions' | 'topics';
 type CandidateSortField = 'candidate_code' | 'full_name' | 'status';
 
 interface SmeBatchDetailViewProps {
@@ -89,6 +96,7 @@ interface SmeLogSessionDraft {
   date: string;
   duration: string;
   topic: string;
+  batchTopicId?: string;
 }
 
 interface SmeEditSessionDraft {
@@ -96,6 +104,7 @@ interface SmeEditSessionDraft {
   date: string;
   duration: string;
   topic: string;
+  batchTopicId?: string;
 }
 
 export function SmeBatchDetailView({
@@ -118,6 +127,8 @@ export function SmeBatchDetailView({
   const [candidates, setCandidates] = useState<SmeBatchCandidate[]>([]);
   const [slots, setSlots] = useState<TimetableSlot[]>([]);
   const [sessions, setSessions] = useState<ClassSession[]>([]);
+  const [batchTopics, setBatchTopics] = useState<BatchTopic[]>([]);
+  const [topicsError, setTopicsError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -182,6 +193,9 @@ export function SmeBatchDetailView({
   const [logTopicInput, setLogTopicInput] = useState(
     () => initialLogDraft.current?.topic ?? '',
   );
+  const [logBatchTopicId, setLogBatchTopicId] = useState(
+    () => initialLogDraft.current?.batchTopicId ?? '',
+  );
   const [loggingSession, setLoggingSession] = useState(false);
   const [sessionFeedback, setSessionFeedback] = useState<{
     type: 'success' | 'error';
@@ -203,6 +217,9 @@ export function SmeBatchDetailView({
   const [editSessTopicInput, setEditSessTopicInput] = useState(
     () => initialEditSessDraft.current?.topic ?? '',
   );
+  const [editSessBatchTopicId, setEditSessBatchTopicId] = useState(
+    () => initialEditSessDraft.current?.batchTopicId ?? '',
+  );
   const [editSessError, setEditSessError] = useState<string | null>(null);
   const [editSessSaving, setEditSessSaving] = useState(false);
 
@@ -210,6 +227,18 @@ export function SmeBatchDetailView({
     null,
   );
   const [sessionDeleting, setSessionDeleting] = useState(false);
+
+  // Topics tab actions
+  const [topicToComplete, setTopicToComplete] = useState<BatchTopic | null>(
+    null,
+  );
+  const [topicActionBusyId, setTopicActionBusyId] = useState<string | null>(
+    null,
+  );
+  const [topicFeedback, setTopicFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   const onBatchCodeLoadedRef = useRef(onBatchCodeLoaded);
   onBatchCodeLoadedRef.current = onBatchCodeLoaded;
@@ -262,8 +291,15 @@ export function SmeBatchDetailView({
       date: logDateInput,
       duration: logDurationInput,
       topic: logTopicInput,
+      batchTopicId: logBatchTopicId,
     });
-  }, [logSessionDraftKey, logDateInput, logDurationInput, logTopicInput]);
+  }, [
+    logSessionDraftKey,
+    logDateInput,
+    logDurationInput,
+    logTopicInput,
+    logBatchTopicId,
+  ]);
 
   useEffect(() => {
     if (editingSessionId) {
@@ -272,6 +308,7 @@ export function SmeBatchDetailView({
         date: editSessDateInput,
         duration: editSessDurationInput,
         topic: editSessTopicInput,
+        batchTopicId: editSessBatchTopicId,
       });
     } else {
       clearSessionDraft(editSessionDraftKey);
@@ -282,6 +319,7 @@ export function SmeBatchDetailView({
     editSessDateInput,
     editSessDurationInput,
     editSessTopicInput,
+    editSessBatchTopicId,
   ]);
 
   const loadBatchWorkspace = useCallback(
@@ -311,31 +349,41 @@ export function SmeBatchDetailView({
       onBatchCodeLoadedRef.current?.(loadedBatch.batch_code);
 
       // Strictly query candidates(id, candidate_code, full_name, status, batch_id) ONLY — never fees, PAN, or documents
-      const [modRes, candRes, slotsRes, sessionsRes] = await Promise.all([
-        client
-          .from('modules')
-          .select('id, code, name, active')
-          .eq('id', loadedBatch.module_id)
-          .maybeSingle(),
-        client
-          .from('candidates')
-          .select('id, candidate_code, full_name, status, batch_id')
-          .eq('batch_id', batchId)
-          .order('candidate_code', { ascending: true }),
-        client
-          .from('timetable_slots')
-          .select(
-            'id, batch_id, sme_id, day_of_week, start_time, end_time, meeting_link',
-          )
-          .eq('batch_id', batchId)
-          .order('day_of_week', { ascending: true })
-          .order('start_time', { ascending: true }),
-        client
-          .from('sessions')
-          .select('id, batch_id, sme_id, session_date, duration_minutes, topic')
-          .eq('batch_id', batchId)
-          .order('session_date', { ascending: false }),
-      ]);
+      const [modRes, candRes, slotsRes, sessionsRes, topicsRes] =
+        await Promise.all([
+          client
+            .from('modules')
+            .select('id, code, name, active')
+            .eq('id', loadedBatch.module_id)
+            .maybeSingle(),
+          client
+            .from('candidates')
+            .select('id, candidate_code, full_name, status, batch_id')
+            .eq('batch_id', batchId)
+            .order('candidate_code', { ascending: true }),
+          client
+            .from('timetable_slots')
+            .select(
+              'id, batch_id, sme_id, day_of_week, start_time, end_time, meeting_link',
+            )
+            .eq('batch_id', batchId)
+            .order('day_of_week', { ascending: true })
+            .order('start_time', { ascending: true }),
+          client
+            .from('sessions')
+            .select(
+              'id, batch_id, sme_id, session_date, duration_minutes, topic, batch_topic_id',
+            )
+            .eq('batch_id', batchId)
+            .order('session_date', { ascending: false }),
+          client
+            .from('v_batch_topics')
+            .select(
+              'id, batch_id, module_topic_id, title, position, status, completed_at, completed_by_name, doubts_until, doubts_open, can_undo',
+            )
+            .eq('batch_id', batchId)
+            .order('position', { ascending: true }),
+        ]);
 
       const fatalErr = candRes.error || slotsRes.error || sessionsRes.error;
       if (fatalErr) {
@@ -352,6 +400,13 @@ export function SmeBatchDetailView({
       setSessions(
         sortSessionsNewestFirst((sessionsRes.data as ClassSession[]) ?? []),
       );
+      if (topicsRes.error) {
+        setTopicsError(formatDbError(topicsRes.error));
+        setBatchTopics([]);
+      } else {
+        setTopicsError(null);
+        setBatchTopics(sortBatchTopics((topicsRes.data as BatchTopic[]) ?? []));
+      }
       setLoading(false);
     },
     [batchId],
@@ -362,6 +417,14 @@ export function SmeBatchDetailView({
   }, [loadBatchWorkspace]);
 
   const normalizedStatus = normalizeTimetableStatus(batch?.timetable_status);
+  const topicsProgress = useMemo(
+    () => computeTopicsProgress(batchTopics),
+    [batchTopics],
+  );
+  const pendingTopics = useMemo(
+    () => filterPendingBatchTopics(batchTopics),
+    [batchTopics],
+  );
 
   const visibleCandidates = useMemo(
     () =>
@@ -586,6 +649,24 @@ export function SmeBatchDetailView({
   };
 
   // --- Sessions Handlers ---
+  const handleSelectLogBatchTopic = (nextTopicId: string) => {
+    setLogBatchTopicId(nextTopicId);
+    if (nextTopicId) {
+      setLogTopicInput((prev) =>
+        getAutoFilledSessionTopicText(prev, nextTopicId, batchTopics),
+      );
+    }
+  };
+
+  const handleSelectEditBatchTopic = (nextTopicId: string) => {
+    setEditSessBatchTopicId(nextTopicId);
+    if (nextTopicId) {
+      setEditSessTopicInput((prev) =>
+        getAutoFilledSessionTopicText(prev, nextTopicId, batchTopics),
+      );
+    }
+  };
+
   const handleLogSession = async (e: React.FormEvent) => {
     e.preventDefault();
     const client = supabase;
@@ -595,6 +676,7 @@ export function SmeBatchDetailView({
       session_date: logDateInput,
       duration_minutes: logDurationInput,
       topic: logTopicInput,
+      batch_topic_id: logBatchTopicId || undefined,
     });
 
     if (!check.ok) {
@@ -621,6 +703,7 @@ export function SmeBatchDetailView({
     await loadBatchWorkspace(false);
     setLoggingSession(false);
     setLogTopicInput('');
+    setLogBatchTopicId('');
     setSessionFeedback({
       type: 'success',
       message: `Logged session "${check.payload.topic}" (${formatDurationMinutes(
@@ -634,11 +717,13 @@ export function SmeBatchDetailView({
     setEditSessDateInput(sess.session_date);
     setEditSessDurationInput(String(sess.duration_minutes));
     setEditSessTopicInput(sess.topic);
+    setEditSessBatchTopicId('');
     setEditSessError(null);
   };
 
   const closeEditSessionModal = () => {
     setEditingSessionId(null);
+    setEditSessBatchTopicId('');
     clearSessionDraft(editSessionDraftKey);
   };
 
@@ -647,10 +732,15 @@ export function SmeBatchDetailView({
     const client = supabase;
     if (!client || !editingSessionId) return;
 
+    const canAssignTopic =
+      Boolean(editingSession && !editingSession.batch_topic_id) &&
+      Boolean(editSessBatchTopicId);
+
     const check = buildSessionPayload(batchId, userId, {
       session_date: editSessDateInput,
       duration_minutes: editSessDurationInput,
       topic: editSessTopicInput,
+      batch_topic_id: canAssignTopic ? editSessBatchTopicId : undefined,
     });
 
     if (!check.ok) {
@@ -662,13 +752,23 @@ export function SmeBatchDetailView({
     setEditSessError(null);
     setSessionFeedback(null);
 
+    const updateFields: {
+      session_date: string;
+      duration_minutes: number;
+      topic: string;
+      batch_topic_id?: string;
+    } = {
+      session_date: check.payload.session_date,
+      duration_minutes: check.payload.duration_minutes,
+      topic: check.payload.topic,
+    };
+    if (canAssignTopic && check.payload.batch_topic_id) {
+      updateFields.batch_topic_id = check.payload.batch_topic_id;
+    }
+
     const { error: updateErr } = await client
       .from('sessions')
-      .update({
-        session_date: check.payload.session_date,
-        duration_minutes: check.payload.duration_minutes,
-        topic: check.payload.topic,
-      })
+      .update(updateFields)
       .eq('id', editingSessionId)
       .eq('sme_id', userId);
 
@@ -684,6 +784,67 @@ export function SmeBatchDetailView({
     setSessionFeedback({
       type: 'success',
       message: `Updated session "${check.payload.topic}".`,
+    });
+  };
+
+  const handleConfirmCompleteTopic = async () => {
+    const client = supabase;
+    if (!client || !topicToComplete) return;
+
+    setTopicActionBusyId(topicToComplete.id);
+    setTopicFeedback(null);
+
+    const target = topicToComplete;
+    const { error: rpcErr } = await client.rpc('set_topic_completed', {
+      p_topic: target.id,
+      p_done: true,
+    });
+
+    if (rpcErr) {
+      setTopicActionBusyId(null);
+      setTopicToComplete(null);
+      setTopicFeedback({
+        type: 'error',
+        message: formatDbError(rpcErr),
+      });
+      return;
+    }
+
+    await loadBatchWorkspace(false);
+    setTopicActionBusyId(null);
+    setTopicToComplete(null);
+    setTopicFeedback({
+      type: 'success',
+      message: `Marked "${target.title}" as completed.`,
+    });
+  };
+
+  const handleUndoTopicCompletion = async (topic: BatchTopic) => {
+    const client = supabase;
+    if (!client) return;
+
+    setTopicActionBusyId(topic.id);
+    setTopicFeedback(null);
+
+    const { error: rpcErr } = await client.rpc('set_topic_completed', {
+      p_topic: topic.id,
+      p_done: false,
+    });
+
+    if (rpcErr) {
+      setTopicActionBusyId(null);
+      setTopicFeedback({
+        type: 'error',
+        message: formatDbError(rpcErr),
+      });
+      return;
+    }
+
+    await loadBatchWorkspace(false);
+    setTopicActionBusyId(null);
+    setTopicFeedback({
+      type: 'success',
+      message: `Reverted "${topic.title}" to pending.`,
     });
   };
 
@@ -798,7 +959,7 @@ export function SmeBatchDetailView({
         </div>
       </div>
 
-      {/* Three Tabs: Candidates, Timetable, Sessions */}
+      {/* Four Tabs: Candidates, Timetable, Sessions, Topics */}
       <div className="border-b border-slate-200 overflow-x-auto">
         <div
           role="tablist"
@@ -818,6 +979,10 @@ export function SmeBatchDetailView({
               {
                 id: 'sessions',
                 label: `Sessions (${sessions.length})`,
+              },
+              {
+                id: 'topics',
+                label: `Topics (${batchTopics.length})`,
               },
             ] as const
           ).map((tab) => {
@@ -1113,7 +1278,7 @@ export function SmeBatchDetailView({
 
             <form
               onSubmit={handleLogSession}
-              className="mt-4 grid grid-cols-1 sm:grid-cols-12 gap-4 items-end"
+              className="mt-4 grid grid-cols-1 sm:grid-cols-12 gap-4 items-start"
               noValidate
             >
               <div className="sm:col-span-3">
@@ -1170,6 +1335,31 @@ export function SmeBatchDetailView({
                   placeholder="e.g. Partitioning, Shuffle Tuning & Broadcast Joins"
                   className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
                 />
+              </div>
+
+              <div className="sm:col-span-12">
+                <label
+                  htmlFor="log-session-batch-topic"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Topic covered <span className="text-slate-400 font-normal">(optional)</span>
+                </label>
+                <select
+                  id="log-session-batch-topic"
+                  value={logBatchTopicId}
+                  onChange={(e) => handleSelectLogBatchTopic(e.target.value)}
+                  className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                >
+                  <option value="">No specific topic</option>
+                  {pendingTopics.map((topic) => (
+                    <option key={topic.id} value={topic.id}>
+                      {topic.title}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-xs text-slate-500">
+                  Saving will mark this topic as completed and candidates will be emailed to verify it.
+                </p>
               </div>
 
               <div className="sm:col-span-12 flex justify-end pt-1">
@@ -1234,7 +1424,14 @@ export function SmeBatchDetailView({
                               {formatDate(sess.session_date)}
                             </td>
                             <td className="px-4 py-3 font-medium text-slate-900">
-                              {sess.topic}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span>{sess.topic}</span>
+                                {sess.batch_topic_id && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap">
+                                    Topic completed
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-4 py-3 font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
                               {formatDurationMinutes(sess.duration_minutes)}
@@ -1281,9 +1478,16 @@ export function SmeBatchDetailView({
                     return (
                       <div key={sess.id} className="p-4 space-y-2.5">
                         <div className="flex items-start justify-between gap-3">
-                          <p className="font-medium text-sm text-slate-900">
-                            {sess.topic}
-                          </p>
+                          <div className="min-w-0 space-y-1">
+                            <p className="font-medium text-sm text-slate-900">
+                              {sess.topic}
+                            </p>
+                            {sess.batch_topic_id && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                Topic completed
+                              </span>
+                            )}
+                          </div>
                           <span className="font-mono text-xs font-semibold text-slate-700 tabular-nums whitespace-nowrap shrink-0">
                             {formatDurationMinutes(sess.duration_minutes)}
                           </span>
@@ -1327,6 +1531,141 @@ export function SmeBatchDetailView({
               </div>
             )}
           </div>
+        </section>
+      )}
+
+      {/* TAB 4: TOPICS */}
+      {activeTab === 'topics' && (
+        <section
+          id="sme-panel-topics"
+          role="tabpanel"
+          aria-labelledby="sme-tab-topics"
+          className="space-y-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-lg font-semibold text-slate-900">
+                Topics
+              </h2>
+              <p className="text-sm text-slate-500 tabular-nums">
+                {topicsProgress.completed} of {topicsProgress.total} topics completed
+              </p>
+            </div>
+          </div>
+
+          {topicsProgress.total > 0 && (
+            <div className="w-full bg-slate-200 rounded-full h-2 overflow-hidden">
+              <div
+                className="bg-emerald-600 h-2 rounded-full transition-all duration-300"
+                style={{ width: `${topicsProgress.percent}%` }}
+              />
+            </div>
+          )}
+
+          {topicFeedback && (
+            <div
+              role={topicFeedback.type === 'error' ? 'alert' : 'status'}
+              className={`p-3.5 rounded-xl text-sm flex items-start justify-between gap-3 ${
+                topicFeedback.type === 'error'
+                  ? 'bg-red-50 border border-red-200 text-red-800'
+                  : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+              }`}
+            >
+              <span>{topicFeedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setTopicFeedback(null)}
+                aria-label="Dismiss topic message"
+                className="p-0.5 opacity-75 hover:opacity-100 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {topicsError ? (
+            <ErrorState
+              title="Could not load batch topics"
+              message={topicsError}
+              onRetry={() => void loadBatchWorkspace(false)}
+            />
+          ) : batchTopics.length === 0 ? (
+            <EmptyState
+              title="No topics set up yet"
+              description="No topics have been set up for this module yet. Ask an admin to add them."
+            />
+          ) : (
+            <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+              {batchTopics.map((topic, idx) => {
+                const isCompleted = topic.status === 'completed';
+                const isBusy = topicActionBusyId === topic.id;
+                return (
+                  <div
+                    key={topic.id}
+                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/60 transition-colors"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs text-slate-400 tabular-nums">
+                          {idx + 1}.
+                        </span>
+                        <p className="text-sm font-medium text-slate-900">
+                          {topic.title}
+                        </p>
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${
+                            isCompleted
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {isCompleted ? 'Completed' : 'Pending'}
+                        </span>
+                      </div>
+
+                      {isCompleted && (
+                        <div className="pl-5 space-y-0.5 text-xs text-slate-500">
+                          <p className="font-mono tabular-nums">
+                            Completed {formatTicketDateTime(topic.completed_at)}
+                          </p>
+                          <p>
+                            {topic.can_undo
+                              ? 'You can undo within 15 minutes of completing. After that, ask an admin.'
+                              : 'Ask an admin to change this'}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0 pl-5 sm:pl-0">
+                      {isCompleted ? (
+                        topic.can_undo ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleUndoTopicCompletion(topic)}
+                            className="min-h-[36px] px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {isBusy ? 'Undoing…' : 'Undo'}
+                          </button>
+                        ) : null
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setTopicToComplete(topic)}
+                          className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Mark completed
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -1522,6 +1861,34 @@ export function SmeBatchDetailView({
             />
           </div>
 
+          {editingSession && !editingSession.batch_topic_id && (
+            <div>
+              <label
+                htmlFor="edit-session-batch-topic"
+                className="block text-sm font-medium text-slate-700 mb-1"
+              >
+                Topic covered{' '}
+                <span className="text-slate-400 font-normal">(optional)</span>
+              </label>
+              <select
+                id="edit-session-batch-topic"
+                value={editSessBatchTopicId}
+                onChange={(e) => handleSelectEditBatchTopic(e.target.value)}
+                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              >
+                <option value="">No specific topic</option>
+                {pendingTopics.map((topic) => (
+                  <option key={topic.id} value={topic.id}>
+                    {topic.title}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-xs text-slate-500">
+                Saving will mark this topic as completed and candidates will be emailed to verify it.
+              </p>
+            </div>
+          )}
+
           <div className="pt-2 flex items-center justify-end gap-3">
             <button
               type="button"
@@ -1603,6 +1970,22 @@ export function SmeBatchDetailView({
         }
         confirmLabel="Delete Session"
         tone="danger"
+      />
+
+      {/* Complete Topic Confirmation */}
+      <ConfirmDialog
+        open={Boolean(topicToComplete)}
+        onClose={() => !topicActionBusyId && setTopicToComplete(null)}
+        onConfirm={() => void handleConfirmCompleteTopic()}
+        loading={Boolean(topicActionBusyId)}
+        title="Mark topic as completed?"
+        message={
+          topicToComplete
+            ? `Mark '${topicToComplete.title}' as completed? Candidates in this batch will be emailed in about 15 minutes to verify it.`
+            : ''
+        }
+        confirmLabel="Mark completed"
+        tone="primary"
       />
     </div>
   );

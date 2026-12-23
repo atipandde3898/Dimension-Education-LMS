@@ -16,6 +16,7 @@ import {
   SortableHeader,
   TableSkeleton,
 } from '../ui/States';
+import { ModuleTopicsDrawer } from './ModuleTopicsDrawer';
 
 const PROGRAM_DRAFT_KEY = 'de_draft_catalog_program';
 const MODULE_DRAFT_KEY = 'de_draft_catalog_module';
@@ -44,6 +45,10 @@ interface CatalogViewProps {
 export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
   const [programs, setPrograms] = useState<Program[]>([]);
   const [modules, setModules] = useState<Module[]>([]);
+  const [topicCountsByModule, setTopicCountsByModule] = useState<
+    Record<string, number>
+  >({});
+  const [topicsModuleId, setTopicsModuleId] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -164,15 +169,24 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
     }
   }, [moduleModalOpen, editingModuleId, moduleCode, moduleName, moduleActive]);
 
+  const topicsModule = useMemo(
+    () =>
+      topicsModuleId
+        ? modules.find((m) => m.id === topicsModuleId) ?? null
+        : null,
+    [modules, topicsModuleId],
+  );
+
   const loadAll = useCallback(async (showSkeleton = true) => {
     const client = supabase;
     if (!client) return;
     if (showSkeleton) setLoading(true);
     setError(null);
 
-    const [progRes, modRes] = await Promise.all([
+    const [progRes, modRes, topicsRes] = await Promise.all([
       client.from('programs').select('id, name, active'),
       client.from('modules').select('id, code, name, active'),
+      client.from('module_topics').select('id, module_id'),
     ]);
 
     if (progRes.error || modRes.error) {
@@ -181,8 +195,19 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
       return;
     }
 
+    const counts: Record<string, number> = {};
+    if (!topicsRes.error && Array.isArray(topicsRes.data)) {
+      for (const row of topicsRes.data as Array<{
+        id: string;
+        module_id: string;
+      }>) {
+        counts[row.module_id] = (counts[row.module_id] ?? 0) + 1;
+      }
+    }
+
     setPrograms((progRes.data as Program[]) ?? []);
     setModules((modRes.data as Module[]) ?? []);
+    setTopicCountsByModule(counts);
     setLoading(false);
   }, []);
 
@@ -802,91 +827,116 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
                             }))
                           }
                         />
+                        <th className="px-4 py-3 text-xs font-semibold text-slate-600 text-left">
+                          Topics
+                        </th>
                         <th className="px-4 py-3 text-xs font-semibold text-slate-600 text-right">
                           Actions
                         </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {visibleModules.map((mod) => (
-                        <tr
-                          key={mod.id}
-                          className="hover:bg-slate-50/70 transition-colors"
-                        >
-                          <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-800 tabular-nums whitespace-nowrap">
-                            {mod.code}
-                          </td>
-                          <td className="px-4 py-3 font-medium text-slate-900">
-                            {mod.name}
-                          </td>
-                          <td className="px-4 py-3">
-                            <span
-                              className={`text-xs font-medium ${
-                                mod.active
-                                  ? 'text-emerald-700'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              {mod.active ? 'Active' : 'Inactive'}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3 text-right">
-                            <div className="inline-flex items-center justify-end gap-3">
+                      {visibleModules.map((mod) => {
+                        const topicCount = topicCountsByModule[mod.id] ?? 0;
+                        return (
+                          <tr
+                            key={mod.id}
+                            onClick={() => setTopicsModuleId(mod.id)}
+                            className="hover:bg-slate-50/70 transition-colors cursor-pointer"
+                          >
+                            <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-800 tabular-nums whitespace-nowrap">
+                              {mod.code}
+                            </td>
+                            <td className="px-4 py-3 font-medium text-slate-900">
+                              {mod.name}
+                            </td>
+                            <td className="px-4 py-3">
+                              <span
+                                className={`text-xs font-medium ${
+                                  mod.active
+                                    ? 'text-emerald-700'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {mod.active ? 'Active' : 'Inactive'}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 whitespace-nowrap">
                               <button
                                 type="button"
-                                onClick={() => openEditModule(mod)}
-                                aria-label={`Edit module ${mod.code}`}
-                                className="text-xs font-medium text-blue-700 hover:text-blue-900 whitespace-nowrap"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setTopicsModuleId(mod.id);
+                                }}
+                                aria-label={`Manage topics for ${mod.code}`}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50/70 border border-blue-200 rounded-md hover:bg-blue-100/70 transition-colors tabular-nums"
                               >
-                                Edit
+                                <span>
+                                  {topicCount} topic{topicCount === 1 ? '' : 's'}
+                                </span>
                               </button>
-                              {mod.active ? (
+                            </td>
+                            <td
+                              className="px-4 py-3 text-right"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex items-center justify-end gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModule(mod)}
+                                  aria-label={`Edit module ${mod.code}`}
+                                  className="text-xs font-medium text-blue-700 hover:text-blue-900 whitespace-nowrap"
+                                >
+                                  Edit
+                                </button>
+                                {mod.active ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setConfirmTarget({
+                                        table: 'modules',
+                                        id: mod.id,
+                                        label: `${mod.code} (${mod.name})`,
+                                        entityType: 'module',
+                                      })
+                                    }
+                                    aria-label={`Deactivate module ${mod.code}`}
+                                    className="text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
+                                  >
+                                    Deactivate
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleReactivate('modules', mod.id)
+                                    }
+                                    aria-label={`Activate module ${mod.code}`}
+                                    className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                                  >
+                                    Activate
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setConfirmTarget({
+                                    setDeleteTarget({
                                       table: 'modules',
                                       id: mod.id,
                                       label: `${mod.code} (${mod.name})`,
                                       entityType: 'module',
                                     })
                                   }
-                                  aria-label={`Deactivate module ${mod.code}`}
+                                  aria-label={`Delete module ${mod.code}`}
                                   className="text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
                                 >
-                                  Deactivate
+                                  Delete
                                 </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleReactivate('modules', mod.id)
-                                  }
-                                  aria-label={`Activate module ${mod.code}`}
-                                  className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
-                                >
-                                  Activate
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setDeleteTarget({
-                                    table: 'modules',
-                                    id: mod.id,
-                                    label: `${mod.code} (${mod.name})`,
-                                    entityType: 'module',
-                                  })
-                                }
-                                aria-label={`Delete module ${mod.code}`}
-                                className="text-xs font-medium text-red-700 hover:text-red-900 whitespace-nowrap"
-                              >
-                                Delete
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1083,6 +1133,12 @@ export function CatalogView({ onNavigatePlacement }: CatalogViewProps) {
         message={`Are you sure you want to permanently delete "${deleteTarget?.label}"? This action cannot be undone.`}
         confirmLabel="Delete"
         tone="danger"
+      />
+
+      <ModuleTopicsDrawer
+        module={topicsModule}
+        onClose={() => setTopicsModuleId(null)}
+        onTopicsChanged={() => void loadAll(false)}
       />
     </div>
   );

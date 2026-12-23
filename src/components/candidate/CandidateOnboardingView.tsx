@@ -188,7 +188,7 @@ export function CandidateOnboardingView({
       const { error: storageErr } = await client.storage
         .from(CANDIDATE_DOCS_BUCKET)
         .upload(validation.storagePath, preparedFile, {
-          upsert: true,
+          upsert: false,
           contentType: preparedFile.type || undefined,
         });
 
@@ -571,11 +571,13 @@ export function CandidateOnboardingView({
                         <span>
                           {isUploading
                             ? 'Uploading…'
-                            : doc
-                              ? 'Upload replacement'
-                              : docType === 'profile_photo'
-                                ? 'Choose photo'
-                                : `Choose ${label} file`}
+                            : isRejected
+                              ? 'Upload again'
+                              : doc
+                                ? 'Upload replacement'
+                                : docType === 'profile_photo'
+                                  ? 'Choose photo'
+                                  : `Choose ${label} file`}
                         </span>
                       </label>
                     )}

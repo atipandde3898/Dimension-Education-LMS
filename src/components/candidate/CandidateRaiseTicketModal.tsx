@@ -156,7 +156,7 @@ export function CandidateRaiseTicketModal({
       const { error: uploadErr } = await client.storage
         .from(CANDIDATE_DOCS_BUCKET)
         .upload(fileCheck.storagePath, preparedFile, {
-          upsert: true,
+          upsert: false,
           contentType: preparedFile.type || undefined,
         });
 

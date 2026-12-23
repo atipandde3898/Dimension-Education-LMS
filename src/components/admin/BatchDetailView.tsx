@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, AlertTriangle, CheckCircle2, Search, Trash2, UserPlus, X } from 'lucide-react';
+import { ArrowLeft, AlertTriangle, CheckCircle2, RefreshCw, Search, Trash2, UserPlus, X } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import type {
   Batch,
   BatchSme,
+  BatchTopic,
   Candidate,
   ClassSession,
   Module,
@@ -11,10 +12,12 @@ import type {
   Program,
   SortDirection,
   TimetableSlot,
+  TopicEmailStatus,
 } from '../../types/database';
 import {
   buildBatchUpdatePayload,
   computeTotalSessionHours,
+  computeTopicsProgress,
   didBatchStartMonthChange,
   filterAndSortRows,
   formatCandidateStatusLabel,
@@ -22,6 +25,9 @@ import {
   formatDateTime,
   formatDbError,
   formatDurationMinutes,
+  formatTicketDateTime,
+  normalizeTopicEmailStatus,
+  sortBatchTopics,
   sortSessionsNewestFirst,
 } from '../../utils/domain';
 import {
@@ -100,6 +106,11 @@ export function BatchDetailView({
   const [enrolledCandidates, setEnrolledCandidates] = useState<Candidate[]>([]);
   const [timetableSlots, setTimetableSlots] = useState<TimetableSlot[]>([]);
   const [sessions, setSessions] = useState<ClassSession[]>([]);
+  const [batchTopics, setBatchTopics] = useState<BatchTopic[]>([]);
+  const [topicsError, setTopicsError] = useState<string | null>(null);
+  const [emailStatusByTopic, setEmailStatusByTopic] = useState<
+    Record<string, TopicEmailStatus>
+  >({});
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -107,6 +118,16 @@ export function BatchDetailView({
   const [batchIdChangeNotice, setBatchIdChangeNotice] = useState<string | null>(
     null,
   );
+  const [syncingTopics, setSyncingTopics] = useState(false);
+  const [topicFeedback, setTopicFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [topicActionTarget, setTopicActionTarget] = useState<{
+    topic: BatchTopic;
+    markDone: boolean;
+  } | null>(null);
+  const [savingTopicStatus, setSavingTopicStatus] = useState(false);
 
   // Assign SME
   const [selectedSmeId, setSelectedSmeId] = useState('');
@@ -178,11 +199,12 @@ export function BatchDetailView({
       batch: Batch;
       candidates: Candidate[];
     } | null> => {
-      if (!supabase) return null;
+      const client = supabase;
+      if (!client) return null;
       if (showSkeleton) setLoading(true);
       setError(null);
 
-    const { data: batchData, error: batchErr } = await supabase
+    const { data: batchData, error: batchErr } = await client
       .from('batches')
       .select(
         'id, batch_code, module_id, mode, start_date, end_date, location, timetable_status, timetable_finalised_at',
@@ -208,26 +230,27 @@ export function BatchDetailView({
       candRes,
       slotsRes,
       sessionsRes,
+      topicsRes,
     ] = await Promise.all([
-      supabase
+      client
         .from('modules')
         .select('id, code, name, active')
         .order('code', { ascending: true }),
-      supabase
+      client
         .from('batch_smes')
         .select('batch_id, sme_id')
         .eq('batch_id', batchId),
-      supabase
+      client
         .from('profiles')
         .select('id, role, full_name, email, phone, active'),
-      supabase.from('programs').select('id, name, active'),
-      supabase
+      client.from('programs').select('id, name, active'),
+      client
         .from('candidates')
         .select(
           'id, profile_id, candidate_code, full_name, email, phone, program_id, module_id, batch_id, counsellor_id, status',
         )
         .eq('batch_id', batchId),
-      supabase
+      client
         .from('timetable_slots')
         .select(
           'id, batch_id, sme_id, day_of_week, start_time, end_time, meeting_link',
@@ -235,11 +258,20 @@ export function BatchDetailView({
         .eq('batch_id', batchId)
         .order('day_of_week', { ascending: true })
         .order('start_time', { ascending: true }),
-      supabase
+      client
         .from('sessions')
-        .select('id, batch_id, sme_id, session_date, duration_minutes, topic')
+        .select(
+          'id, batch_id, sme_id, session_date, duration_minutes, topic, batch_topic_id',
+        )
         .eq('batch_id', batchId)
         .order('session_date', { ascending: false }),
+      client
+        .from('v_batch_topics')
+        .select(
+          'id, batch_id, module_topic_id, title, position, status, completed_at, completed_by_name, doubts_until, doubts_open, can_undo',
+        )
+        .eq('batch_id', batchId)
+        .order('position', { ascending: true }),
     ]);
 
     if (
@@ -280,6 +312,48 @@ export function BatchDetailView({
     setSessions(
       sortSessionsNewestFirst((sessionsRes.data as ClassSession[]) ?? []),
     );
+
+    if (topicsRes.error) {
+      setTopicsError(formatDbError(topicsRes.error));
+      setBatchTopics([]);
+      setEmailStatusByTopic({});
+    } else {
+      setTopicsError(null);
+      const loadedTopics = sortBatchTopics(
+        (topicsRes.data as BatchTopic[]) ?? [],
+      );
+      setBatchTopics(loadedTopics);
+
+      const completedTopics = loadedTopics.filter(
+        (t) => t.status === 'completed',
+      );
+      if (completedTopics.length > 0) {
+        const emailResults = await Promise.all(
+          completedTopics.map(async (topic) => {
+            const { data: statusData, error: statusErr } = await client.rpc(
+              'topic_email_status',
+              { p_topic: topic.id },
+            );
+            return {
+              topicId: topic.id,
+              status: statusErr
+                ? null
+                : normalizeTopicEmailStatus(statusData),
+            };
+          }),
+        );
+        const statusMap: Record<string, TopicEmailStatus> = {};
+        for (const entry of emailResults) {
+          if (entry.status) {
+            statusMap[entry.topicId] = entry.status;
+          }
+        }
+        setEmailStatusByTopic(statusMap);
+      } else {
+        setEmailStatusByTopic({});
+      }
+    }
+
     setLoading(false);
     return { batch: loadedBatch, candidates: loadedCandidates };
   }, [batchId]);
@@ -387,6 +461,11 @@ export function BatchDetailView({
   const sessionTotals = useMemo(
     () => computeTotalSessionHours(sessions),
     [sessions],
+  );
+
+  const topicsProgress = useMemo(
+    () => computeTopicsProgress(batchTopics),
+    [batchTopics],
   );
 
   const visibleCandidates = useMemo(
@@ -563,6 +642,66 @@ export function BatchDetailView({
     }
 
     onBack();
+  };
+
+  const handleSyncBatchTopics = async () => {
+    if (!supabase) return;
+    setSyncingTopics(true);
+    setTopicFeedback(null);
+
+    const { data, error: syncErr } = await supabase.rpc('sync_batch_topics', {
+      p_batch: batchId,
+    });
+
+    if (syncErr) {
+      setSyncingTopics(false);
+      setTopicFeedback({
+        type: 'error',
+        message: formatDbError(syncErr),
+      });
+      return;
+    }
+
+    const addedCount = Number(data ?? 0) || 0;
+    await loadBatchDetails(false);
+    setSyncingTopics(false);
+    setTopicFeedback({
+      type: 'success',
+      message: `Added ${addedCount} ${addedCount === 1 ? 'topic' : 'topics'} from module.`,
+    });
+  };
+
+  const handleConfirmTopicAction = async () => {
+    if (!supabase || !topicActionTarget) return;
+
+    setSavingTopicStatus(true);
+    setTopicFeedback(null);
+
+    const { topic, markDone } = topicActionTarget;
+    const { error: rpcErr } = await supabase.rpc('set_topic_completed', {
+      p_topic: topic.id,
+      p_done: markDone,
+    });
+
+    if (rpcErr) {
+      setSavingTopicStatus(false);
+      setTopicActionTarget(null);
+      setTopicFeedback({
+        type: 'error',
+        message: formatDbError(rpcErr),
+      });
+      return;
+    }
+
+    await loadBatchDetails(false);
+    setSavingTopicStatus(false);
+    setTopicActionTarget(null);
+    setTopicFeedback({
+      type: 'success',
+      message: markDone
+        ? `Marked "${topic.title}" as completed.`
+        : `Reverted "${topic.title}" to pending.`,
+    });
   };
 
   const handleCandidateSort = (field: CandidateSortField) => {
@@ -1003,6 +1142,167 @@ export function BatchDetailView({
         />
       </section>
 
+      {/* Curriculum Topics Section */}
+      <section className="space-y-4" aria-labelledby="batch-topics-heading">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h2
+              id="batch-topics-heading"
+              className="text-lg font-semibold text-slate-900"
+            >
+              Topics
+            </h2>
+            <p className="text-sm text-slate-500 tabular-nums">
+              {topicsProgress.completed} of {topicsProgress.total} topics completed
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={syncingTopics}
+            onClick={() => void handleSyncBatchTopics()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 self-start sm:self-auto"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${syncingTopics ? 'animate-spin' : ''}`}
+            />
+            {syncingTopics ? 'Adding…' : 'Add missing topics from module'}
+          </button>
+        </div>
+
+        {topicsProgress.total > 0 && (
+          <div className="w-full bg-slate-200 rounded-full h-2 overflow-hidden">
+            <div
+              className="bg-emerald-600 h-2 rounded-full transition-all duration-300"
+              style={{ width: `${topicsProgress.percent}%` }}
+            />
+          </div>
+        )}
+
+        {topicFeedback && (
+          <div
+            role={topicFeedback.type === 'error' ? 'alert' : 'status'}
+            className={`p-3.5 rounded-xl text-sm flex items-start justify-between gap-3 ${
+              topicFeedback.type === 'error'
+                ? 'bg-red-50 border border-red-200 text-red-800'
+                : 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+            }`}
+          >
+            <span>{topicFeedback.message}</span>
+            <button
+              type="button"
+              onClick={() => setTopicFeedback(null)}
+              aria-label="Dismiss topic message"
+              className="p-0.5 opacity-75 hover:opacity-100 rounded"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {topicsError ? (
+          <ErrorState
+            title="Could not load batch topics"
+            message={topicsError}
+            onRetry={() => void loadBatchDetails(false)}
+          />
+        ) : batchTopics.length === 0 ? (
+          <EmptyState
+            title="No topics in this batch yet"
+            description="Add active topics to this module in Catalog, or click 'Add missing topics from module' above."
+          />
+        ) : (
+          <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+            {batchTopics.map((topic, idx) => {
+              const isCompleted = topic.status === 'completed';
+              const emailStatus = emailStatusByTopic[topic.id];
+              return (
+                <div
+                  key={topic.id}
+                  className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/60 transition-colors"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-xs text-slate-400 tabular-nums">
+                        {idx + 1}.
+                      </span>
+                      <p className="text-sm font-medium text-slate-900">
+                        {topic.title}
+                      </p>
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${
+                          isCompleted
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {isCompleted ? 'Completed' : 'Pending'}
+                      </span>
+                    </div>
+
+                    {isCompleted && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 pl-5">
+                        <span className="font-mono tabular-nums">
+                          Completed {formatTicketDateTime(topic.completed_at)}
+                        </span>
+                        {topic.completed_by_name && (
+                          <span>by {topic.completed_by_name}</span>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        {topic.doubts_open ? (
+                          <span className="font-medium text-amber-700">
+                            Doubts open until{' '}
+                            {formatTicketDateTime(topic.doubts_until)}
+                          </span>
+                        ) : (
+                          <span className="font-medium text-emerald-700">
+                            Verified
+                          </span>
+                        )}
+                        {emailStatus && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">
+                              Emails: {emailStatus.sent} sent,{' '}
+                              {emailStatus.waiting} waiting of{' '}
+                              {emailStatus.total}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 pl-5 sm:pl-0">
+                    {isCompleted ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTopicActionTarget({ topic, markDone: false })
+                        }
+                        className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
+                      >
+                        Undo
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTopicActionTarget({ topic, markDone: true })
+                        }
+                        className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap"
+                      >
+                        Mark completed
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Read-Only Sessions Log Section with Total Hours */}
       <section className="space-y-4" aria-labelledby="batch-sessions-heading">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -1285,6 +1585,30 @@ export function BatchDetailView({
         message="This also deletes its timetable and session log."
         confirmLabel="Delete batch"
         tone="danger"
+      />
+
+      {/* Confirm Complete / Undo Batch Topic */}
+      <ConfirmDialog
+        open={Boolean(topicActionTarget)}
+        onClose={() => !savingTopicStatus && setTopicActionTarget(null)}
+        onConfirm={() => void handleConfirmTopicAction()}
+        loading={savingTopicStatus}
+        title={
+          topicActionTarget?.markDone
+            ? `Mark "${topicActionTarget.topic.title}" as completed?`
+            : `Undo completion for "${topicActionTarget?.topic.title ?? ''}"?`
+        }
+        message={
+          topicActionTarget
+            ? topicActionTarget.markDone
+              ? 'Candidates in this batch will be emailed in about 15 minutes to verify it.'
+              : (emailStatusByTopic[topicActionTarget.topic.id]?.sent ?? 0) > 0
+                ? 'Some verification emails were already sent. Revert this topic back to pending?'
+                : 'Revert this topic back to pending?'
+            : ''
+        }
+        confirmLabel={topicActionTarget?.markDone ? 'Mark completed' : 'Undo completion'}
+        tone={topicActionTarget?.markDone ? 'primary' : 'warning'}
       />
     </div>
   );

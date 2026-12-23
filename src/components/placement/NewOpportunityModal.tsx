@@ -253,7 +253,7 @@ export function NewOpportunityModal({
       const { error: uploadErr } = await client.storage
         .from(OPPORTUNITY_FILES_BUCKET)
         .upload(check.storagePath, file, {
-          upsert: true,
+          upsert: false,
           contentType: file.type || undefined,
         });
 

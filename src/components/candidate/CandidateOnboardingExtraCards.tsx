@@ -1470,8 +1470,6 @@ export function CandidateCvCard({
         return;
       }
 
-      const oldStoragePath = cv?.storage_path ?? null;
-
       // 1. Upload new file with upsert: false
       const { error: uploadErr } = await client.storage
         .from(CANDIDATE_DOCS_BUCKET)
@@ -1498,17 +1496,6 @@ export function CandidateCvCard({
         if (updateErr) {
           setError(formatUploadError(updateErr));
           return;
-        }
-
-        // 3. Delete old file from storage (ignore errors if delete fails)
-        if (oldStoragePath && oldStoragePath !== validation.storagePath) {
-          try {
-            await client.storage
-              .from(CANDIDATE_DOCS_BUCKET)
-              .remove([oldStoragePath]);
-          } catch {
-            // Ignore storage cleanup errors
-          }
         }
       } else {
         const { error: insertErr } = await client.from('candidate_cv').insert({

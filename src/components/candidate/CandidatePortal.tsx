@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import type {
   Batch,
+  BatchTopic,
   Candidate,
   CandidateCv,
   CandidateDocument,
@@ -30,6 +31,7 @@ import {
   maskPan,
   sanitizeStoredCandidateSection,
   sanitizeStoredOpportunitiesTab,
+  sortBatchTopics,
   sortCandidateOpportunitiesSoonestFirst,
 } from '../../utils/domain';
 import { ComingSoonScreen } from '../ComingSoonScreen';
@@ -48,6 +50,7 @@ import {
 import { CandidateProfileView } from './CandidateProfileView';
 import { CandidateTicketsView } from './CandidateTicketsView';
 import { CandidateTimetableView } from './CandidateTimetableView';
+import { CandidateTopicsView } from './CandidateTopicsView';
 
 interface CandidatePortalProps {
   userId: string;
@@ -118,10 +121,12 @@ export function CandidatePortal({
   const [installments, setInstallments] = useState<InstallmentStatus[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
 
-  // Batch timetable & completed sessions state
+  // Batch timetable, completed sessions & curriculum topics state
   const [assignedBatch, setAssignedBatch] = useState<Batch | null>(null);
   const [timetableSlots, setTimetableSlots] = useState<TimetableSlot[]>([]);
   const [batchSessions, setBatchSessions] = useState<ClassSession[]>([]);
+  const [batchTopics, setBatchTopics] = useState<BatchTopic[]>([]);
+  const [topicsError, setTopicsError] = useState<string | null>(null);
 
   // Open unanswered placement opportunities & complete opportunity history
   const [candidateOpportunities, setCandidateOpportunities] = useState<
@@ -180,6 +185,8 @@ export function CandidatePortal({
         setAssignedBatch(null);
         setTimetableSlots([]);
         setBatchSessions([]);
+        setBatchTopics([]);
+        setTopicsError(null);
         setCandidateOpportunities([]);
         setOpportunitiesError(null);
         setOpportunityHistory([]);
@@ -229,6 +236,16 @@ export function CandidatePortal({
             .order('session_date', { ascending: false })
         : Promise.resolve({ data: [], error: null });
 
+      const topicsPromise = cand.batch_id
+        ? client
+            .from('v_batch_topics')
+            .select(
+              'id, batch_id, module_topic_id, title, position, status, completed_at, completed_by_name, doubts_until, doubts_open, can_undo',
+            )
+            .eq('batch_id', cand.batch_id)
+            .order('position', { ascending: true })
+        : Promise.resolve({ data: [], error: null });
+
       const onboardingPromise = client
         .from('v_onboarding_status')
         .select(
@@ -251,6 +268,7 @@ export function CandidatePortal({
         batchRes,
         slotsRes,
         sessionsRes,
+        topicsRes,
         onbRes,
         oppsRes,
         historyRes,
@@ -317,6 +335,7 @@ export function CandidatePortal({
         batchPromise,
         slotsPromise,
         sessionsPromise,
+        topicsPromise,
         onboardingPromise,
         client
           .from('v_candidate_opportunities')
@@ -397,6 +416,13 @@ export function CandidatePortal({
         slotsRes.error ? [] : ((slotsRes.data as TimetableSlot[]) ?? []),
       );
       setBatchSessions((sessionsRes.data as ClassSession[]) ?? []);
+      if (topicsRes.error) {
+        setTopicsError(formatDbError(topicsRes.error));
+        setBatchTopics([]);
+      } else {
+        setTopicsError(null);
+        setBatchTopics(sortBatchTopics((topicsRes.data as BatchTopic[]) ?? []));
+      }
       if (oppsRes.error) {
         setOpportunitiesError(formatDbError(oppsRes.error));
         setCandidateOpportunities([]);
@@ -570,6 +596,7 @@ export function CandidatePortal({
           unansweredOpportunitiesCount={unansweredOpportunitiesCount}
           soonestOpportunity={soonestWaitingOpportunity}
           opportunityHistory={opportunityHistory}
+          batchTopics={batchTopics}
           onGoToOnboarding={() => setActiveSection('onboarding')}
           onGoToOpportunities={() => {
             setOpportunitiesTab('open');
@@ -579,6 +606,7 @@ export function CandidatePortal({
             setOpportunitiesTab('history');
             setActiveSection('opportunities');
           }}
+          onGoToTopics={() => setActiveSection('topics')}
           onGoToFees={() => setActiveSection('fees')}
         />
       ) : activeSection === 'onboarding' ? (
@@ -624,6 +652,17 @@ export function CandidatePortal({
           batchCodeFallback={overview.batch_code}
           slots={timetableSlots}
           sessions={batchSessions}
+          isLocked={isTimetableLocked}
+          onGoToOnboarding={() => setActiveSection('onboarding')}
+          onRefresh={() => loadCandidateWorkspace(false)}
+          refreshing={refreshing}
+        />
+      ) : activeSection === 'topics' ? (
+        <CandidateTopicsView
+          batch={assignedBatch}
+          batchCodeFallback={overview.batch_code}
+          topics={batchTopics}
+          topicsError={topicsError}
           isLocked={isTimetableLocked}
           onGoToOnboarding={() => setActiveSection('onboarding')}
           onRefresh={() => loadCandidateWorkspace(false)}

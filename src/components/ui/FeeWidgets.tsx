@@ -121,3 +121,12 @@ export function PaymentFinanceEmailBadge({
     </span>
   );
 }
+
+export function UnlinkedBadge() {
+  return (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium text-[#C98A0B] bg-[#FDF4E0] border border-[#F6DEAA] rounded-md whitespace-nowrap shrink-0">
+      <AlertCircle className="w-3 h-3 text-[#C98A0B] shrink-0" />
+      Unlinked
+    </span>
+  );
+}

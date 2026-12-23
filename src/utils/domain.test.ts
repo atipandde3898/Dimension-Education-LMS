@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAdminLinkInstallmentPayload,
   buildAdminPaymentDecisionPayload,
   buildBatchCreatePayload,
   buildBatchUpdatePayload,
@@ -25,8 +26,10 @@ import {
   buildTicketCreatePayload,
   buildTicketMessagePayload,
   buildTimetableSlotPayload,
+  canAdminLinkPayment,
   computeCounsellorPortfolioMetrics,
   computeInstallmentMismatch,
+  computeInstallmentRemainingAmount,
   computeOnboardingProgress,
   computeOpportunityCounts,
   computeOpportunityStatus,
@@ -56,7 +59,9 @@ import {
   validateAndBuildTicketAttachmentUpload,
   validateAndBuildWorkPayload,
   filterBatchesByModule,
+  filterPayableInstallments,
   findNextDueInstallment,
+  formatInstallmentStateLabel,
   formatAmount,
   formatDate,
   formatDateDdMmmYyyy,
@@ -77,6 +82,7 @@ import {
   normalizeTimetableStatus,
   resolvePortalArea,
   sortSessionsNewestFirst,
+  shouldWarnUnlinkedPaymentConfirm,
   validateAndBuildDocUpload,
   validateAndBuildPaymentProofUpload,
   validatePasswordRules,
@@ -126,6 +132,15 @@ import {
   buildRequestFinanceEmailRpcParams,
   sortConfirmedPaymentsNewestFirst,
   buildFinanceEmailPreviewModel,
+  validateModuleTopicTitle,
+  sortModuleTopics,
+  getNextModuleTopicPosition,
+  reorderModuleTopicsWithPositions,
+  sortBatchTopics,
+  computeTopicsProgress,
+  filterPendingBatchTopics,
+  normalizeTopicEmailStatus,
+  getAutoFilledSessionTopicText,
 } from './domain';
 import {
   INTERESTED_CANDIDATES_EXCEL_HEADERS,
@@ -138,11 +153,13 @@ import { createReportWorkbook } from './excel';
 import * as XLSX from 'xlsx';
 import type {
   Batch,
+  BatchTopic,
   CandidateApplication,
   CandidateOpportunityHistoryItem,
   CandidateOverview,
   CandidateProfileFull,
   InstallmentStatus,
+  ModuleTopic,
   OpportunityResponse,
   TimetableSlot,
 } from '../types/database';
@@ -421,26 +438,51 @@ test('PAN validation converts to uppercase, enforces regex, and masks as ABCDE**
 });
 
 test('document upload validation, storage path format, progress, and review payloads', () => {
-  const pdfCheck = validateAndBuildDocUpload('cand-42', 'enrollment_form', {
-    name: 'Signed Form.PDF',
-    size: 1024 * 500,
-    type: 'application/pdf',
-  });
+  const pdfCheck = validateAndBuildDocUpload(
+    'cand-42',
+    'enrollment_form',
+    {
+      name: 'Signed Form #1 (final).PDF',
+      size: 1024 * 500,
+      type: 'application/pdf',
+    },
+    1762162000000,
+  );
   assert.deepEqual(pdfCheck, {
     ok: true,
     ext: 'pdf',
-    storagePath: 'cand-42/enrollment_form/enrollment_form.pdf',
+    storagePath: 'cand-42/enrollment_form/1762162000000-Signed_Form_1_final.pdf',
   });
 
-  const jpegCheck = validateAndBuildDocUpload('cand-42', 'photo_id', {
-    name: 'passport.jpeg',
-    size: 2048,
-    type: 'image/jpeg',
-  });
+  const reuploadCheck = validateAndBuildDocUpload(
+    'cand-42',
+    'enrollment_form',
+    {
+      name: 'Signed Form #1 (final).PDF',
+      size: 1024 * 500,
+      type: 'application/pdf',
+    },
+    1762162005000,
+  );
+  assert.equal(reuploadCheck.ok, true);
+  if (pdfCheck.ok && reuploadCheck.ok) {
+    assert.notEqual(reuploadCheck.storagePath, pdfCheck.storagePath);
+  }
+
+  const jpegCheck = validateAndBuildDocUpload(
+    'cand-42',
+    'photo_id',
+    {
+      name: 'passport-2026_front.jpeg',
+      size: 2048,
+      type: 'image/jpeg',
+    },
+    1762162000001,
+  );
   assert.deepEqual(jpegCheck, {
     ok: true,
     ext: 'jpg',
-    storagePath: 'cand-42/photo_id/photo_id.jpg',
+    storagePath: 'cand-42/photo_id/1762162000001-passport-2026_front.jpg',
   });
 
   const oversize = validateAndBuildDocUpload('cand-42', 'pan', {
@@ -460,11 +502,12 @@ test('document upload validation, storage path format, progress, and review payl
   const upsertPayload = buildCandidateDocUpsertPayload(
     'cand-42',
     'pan',
-    'cand-42/pan/pan.png',
+    'cand-42/pan/1762162000000-pan.png',
     '2026-11-03T08:00:00.000Z',
   );
   assert.equal(upsertPayload.status, 'pending');
-  assert.equal(upsertPayload.storage_path, 'cand-42/pan/pan.png');
+  assert.equal(upsertPayload.review_note, null);
+  assert.equal(upsertPayload.storage_path, 'cand-42/pan/1762162000000-pan.png');
 
   // Progress bar math (4 required documents now)
   assert.deepEqual(
@@ -1303,28 +1346,38 @@ test('formatTicketDateTime formats in Asia/Kolkata 12-hour AM/PM format and hand
   assert.equal(getTicketStatusLabel('closed'), 'Closed');
 });
 
-test('profile photo upload validation enforces jpg/png only and exact bucket path', () => {
+test('profile photo upload validation enforces jpg/png only and unique timestamped profile.jpg path', () => {
   // Profile photo: accepts JPG
-  const jpgCheck = validateAndBuildDocUpload('cand-99', 'profile_photo', {
-    name: 'passport_photo.JPG',
-    size: 1024 * 500,
-    type: 'image/jpeg',
-  });
+  const jpgCheck = validateAndBuildDocUpload(
+    'cand-99',
+    'profile_photo',
+    {
+      name: 'passport_photo.JPG',
+      size: 1024 * 500,
+      type: 'image/jpeg',
+    },
+    1762162000000,
+  );
   assert.equal(jpgCheck.ok, true);
   if (jpgCheck.ok) {
-    assert.equal(jpgCheck.storagePath, 'cand-99/profile_photo/profile_photo.jpg');
+    assert.equal(jpgCheck.storagePath, 'cand-99/profile_photo/1762162000000-profile.jpg');
     assert.equal(jpgCheck.ext, 'jpg');
   }
 
-  // Profile photo: accepts PNG
-  const pngCheck = validateAndBuildDocUpload('cand-99', 'profile_photo', {
-    name: 'photo.png',
-    size: 1024 * 200,
-    type: 'image/png',
-  });
+  // Profile photo: accepts PNG and generates unique timestamped profile.jpg path
+  const pngCheck = validateAndBuildDocUpload(
+    'cand-99',
+    'profile_photo',
+    {
+      name: 'photo.png',
+      size: 1024 * 200,
+      type: 'image/png',
+    },
+    1762162005000,
+  );
   assert.equal(pngCheck.ok, true);
   if (pngCheck.ok) {
-    assert.equal(pngCheck.storagePath, 'cand-99/profile_photo/profile_photo.png');
+    assert.equal(pngCheck.storagePath, 'cand-99/profile_photo/1762162005000-profile.jpg');
     assert.equal(pngCheck.ext, 'png');
   }
 
@@ -3057,4 +3110,358 @@ test('finance email status badges, resend detection, note validation, preview mo
     ['p-newest', 'p-mid', 'p-old'],
   );
 });
+
+test('module topic validation, ordering, 10/20/30 reordering, batch topic progress, session topic linking, and sanitizers work accurately', () => {
+  // Title validation (2..200 chars & unique within module case-insensitively)
+  const existingTopics: ModuleTopic[] = [
+    {
+      id: 'mt-1',
+      module_id: 'mod-1',
+      title: 'SAP Architecture Overview',
+      position: 10,
+      active: true,
+      created_at: '2026-12-01T10:00:00Z',
+    },
+    {
+      id: 'mt-2',
+      module_id: 'mod-1',
+      title: 'General Ledger Configuration',
+      position: 20,
+      active: true,
+      created_at: '2026-12-01T10:05:00Z',
+    },
+    {
+      id: 'mt-3',
+      module_id: 'mod-1',
+      title: 'Accounts Payable',
+      position: 30,
+      active: false,
+      created_at: '2026-12-01T10:10:00Z',
+    },
+  ];
+
+  assert.equal(validateModuleTopicTitle('A', existingTopics).ok, false);
+  assert.equal(validateModuleTopicTitle('A'.repeat(201), existingTopics).ok, false);
+  assert.equal(
+    validateModuleTopicTitle('  sap architecture overview  ', existingTopics).ok,
+    false,
+  );
+  // Allow saving same title when editing that exact topic
+  assert.deepEqual(
+    validateModuleTopicTitle('  SAP Architecture Overview ', existingTopics, 'mt-1'),
+    { ok: true, title: 'SAP Architecture Overview' },
+  );
+  assert.deepEqual(
+    validateModuleTopicTitle('  Asset Accounting  ', existingTopics),
+    { ok: true, title: 'Asset Accounting' },
+  );
+
+  // Next position calculation
+  assert.equal(getNextModuleTopicPosition([]), 10);
+  assert.equal(getNextModuleTopicPosition(existingTopics), 40);
+
+  // Reordering saves position values 10, 20, 30 in the shown order
+  const moveUpTop = reorderModuleTopicsWithPositions(existingTopics, 'mt-1', 'up');
+  assert.equal(moveUpTop.changed, false);
+  assert.deepEqual(moveUpTop.updates, []);
+
+  const moveDownBottom = reorderModuleTopicsWithPositions(
+    existingTopics,
+    'mt-3',
+    'down',
+  );
+  assert.equal(moveDownBottom.changed, false);
+
+  const moveMidUp = reorderModuleTopicsWithPositions(existingTopics, 'mt-2', 'up');
+  assert.equal(moveMidUp.changed, true);
+  assert.deepEqual(
+    moveMidUp.ordered.map((t) => ({ id: t.id, position: t.position })),
+    [
+      { id: 'mt-2', position: 10 },
+      { id: 'mt-1', position: 20 },
+      { id: 'mt-3', position: 30 },
+    ],
+  );
+  assert.deepEqual(moveMidUp.updates, [
+    { id: 'mt-2', position: 10 },
+    { id: 'mt-1', position: 20 },
+  ]);
+
+  // Sort handles non-10/20/30 positions cleanly
+  assert.deepEqual(
+    sortModuleTopics([existingTopics[2], existingTopics[0], existingTopics[1]]).map(
+      (t) => t.id,
+    ),
+    ['mt-1', 'mt-2', 'mt-3'],
+  );
+
+  // Batch topics sorting, pending filtering, and progress
+  const batchTopics: BatchTopic[] = [
+    {
+      id: 'bt-2',
+      batch_id: 'b-1',
+      module_topic_id: 'mt-2',
+      title: 'GL Config',
+      position: 20,
+      status: 'pending',
+      completed_at: null,
+      completed_by_name: null,
+      doubts_until: null,
+      doubts_open: false,
+      can_undo: false,
+    },
+    {
+      id: 'bt-1',
+      batch_id: 'b-1',
+      module_topic_id: 'mt-1',
+      title: 'Architecture',
+      position: 10,
+      status: 'completed',
+      completed_at: '2026-12-06T10:00:00Z',
+      completed_by_name: 'Priya Sharma',
+      doubts_until: '2026-12-07T10:00:00Z',
+      doubts_open: true,
+      can_undo: true,
+    },
+    {
+      id: 'bt-3',
+      batch_id: 'b-1',
+      module_topic_id: 'mt-3',
+      title: 'AP Basics',
+      position: 30,
+      status: 'pending',
+      completed_at: null,
+      completed_by_name: null,
+      doubts_until: null,
+      doubts_open: false,
+      can_undo: false,
+    },
+  ];
+
+  assert.deepEqual(
+    sortBatchTopics(batchTopics).map((t) => t.id),
+    ['bt-1', 'bt-2', 'bt-3'],
+  );
+  assert.deepEqual(
+    filterPendingBatchTopics(batchTopics).map((t) => t.id),
+    ['bt-2', 'bt-3'],
+  );
+  assert.deepEqual(computeTopicsProgress(batchTopics), {
+    completed: 1,
+    total: 3,
+    percent: 33,
+  });
+  assert.deepEqual(computeTopicsProgress([]), {
+    completed: 0,
+    total: 0,
+    percent: 0,
+  });
+
+  // topic_email_status normalization supports both array and single-object responses
+  assert.deepEqual(normalizeTopicEmailStatus([{ total: 12, sent: 10, waiting: 2 }]), {
+    total: 12,
+    sent: 10,
+    waiting: 2,
+  });
+  assert.deepEqual(normalizeTopicEmailStatus({ total: 5, sent: 5, waiting: 0 }), {
+    total: 5,
+    sent: 5,
+    waiting: 0,
+  });
+  assert.deepEqual(normalizeTopicEmailStatus(null), {
+    total: 0,
+    sent: 0,
+    waiting: 0,
+  });
+
+  // Session topic auto-fill & payload linking
+  assert.equal(getAutoFilledSessionTopicText('', 'bt-2', batchTopics), 'GL Config');
+  assert.equal(
+    getAutoFilledSessionTopicText('Custom text already typed', 'bt-2', batchTopics),
+    'Custom text already typed',
+  );
+  assert.equal(getAutoFilledSessionTopicText('', '', batchTopics), '');
+
+  const withoutTopic = buildSessionPayload('b-1', 'sme-1', {
+    session_date: '2026-12-06',
+    duration_minutes: 90,
+    topic: 'Recap session',
+    batch_topic_id: '',
+  });
+  assert.equal(withoutTopic.ok, true);
+  if (withoutTopic.ok) {
+    assert.equal('batch_topic_id' in withoutTopic.payload, false);
+  }
+
+  const withTopic = buildSessionPayload('b-1', 'sme-1', {
+    session_date: '2026-12-06',
+    duration_minutes: 90,
+    topic: 'GL Config',
+    batch_topic_id: 'bt-2',
+  });
+  assert.equal(withTopic.ok, true);
+  if (withTopic.ok) {
+    assert.equal(withTopic.payload.batch_topic_id, 'bt-2');
+  }
+
+  // Sanitizers accept 'topics'
+  assert.equal(sanitizeStoredCandidateSection('topics'), 'topics');
+  assert.equal(sanitizeStoredSmeBatchTab('topics'), 'topics');
+});
+
+test('candidate payment installment filtering, pre-fill amount, required selection, and admin link-to-installment rules', () => {
+  const installments = [
+    {
+      id: 'inst-3',
+      candidate_id: 'cand-1',
+      seq: 3,
+      due_date: '2026-12-20',
+      amount: 50000,
+      paid: 0,
+      pending_amount: 0,
+      state: 'upcoming' as const,
+    },
+    {
+      id: 'inst-1',
+      candidate_id: 'cand-1',
+      seq: 1,
+      due_date: '2026-11-15',
+      amount: 50000,
+      paid: 50000,
+      pending_amount: 0,
+      state: 'paid' as const,
+    },
+    {
+      id: 'inst-2',
+      candidate_id: 'cand-1',
+      seq: 2,
+      due_date: '2026-12-01',
+      amount: 50000,
+      paid: 15000,
+      pending_amount: 10000,
+      state: 'overdue' as const,
+    },
+    {
+      id: 'inst-4',
+      candidate_id: 'cand-1',
+      seq: 4,
+      due_date: '2026-12-30',
+      amount: 25000,
+      paid: 0,
+      pending_amount: 25000,
+      state: 'submitted' as const,
+    },
+  ];
+
+  // Excludes 'paid' and 'submitted', sorts by seq ascending
+  const payable = filterPayableInstallments(installments);
+  assert.deepEqual(
+    payable.map((i) => i.id),
+    ['inst-2', 'inst-3'],
+  );
+
+  // Pre-fill calculates amount - paid - pending_amount, clamped >= 0
+  assert.equal(computeInstallmentRemainingAmount(installments[2]), 25000);
+  assert.equal(computeInstallmentRemainingAmount(installments[1]), 0);
+  assert.equal(computeInstallmentRemainingAmount(installments[0]), 50000);
+  assert.equal(
+    computeInstallmentRemainingAmount({
+      amount: 10000,
+      paid: 8000,
+      pending_amount: 5000,
+    }),
+    0,
+  );
+
+  // When candidate has installments, missing installment_id or paid/submitted installment is rejected
+  const missingInst = buildCandidatePaymentInsertPayload(
+    {
+      candidate_id: 'cand-1',
+      installment_id: '',
+      amount: '25000',
+      paid_on: '2026-12-10',
+      reference: 'UTR999',
+      proof_path: 'cand-1/payments/proof.pdf',
+    },
+    { hasAnyInstallments: true, payableInstallments: payable },
+  );
+  assert.equal(missingInst.ok, false);
+
+  const paidInstAttempt = buildCandidatePaymentInsertPayload(
+    {
+      candidate_id: 'cand-1',
+      installment_id: 'inst-1',
+      amount: '25000',
+      paid_on: '2026-12-10',
+      reference: 'UTR999',
+      proof_path: 'cand-1/payments/proof.pdf',
+    },
+    { hasAnyInstallments: true, payableInstallments: payable },
+  );
+  assert.equal(paidInstAttempt.ok, false);
+
+  // Valid payable installment succeeds
+  const validWithInst = buildCandidatePaymentInsertPayload(
+    {
+      candidate_id: 'cand-1',
+      installment_id: 'inst-2',
+      amount: '25000',
+      paid_on: '2026-12-10',
+      reference: 'UTR999',
+      proof_path: 'cand-1/payments/proof.pdf',
+    },
+    { hasAnyInstallments: true, payableInstallments: payable },
+  );
+  assert.equal(validWithInst.ok, true);
+  if (validWithInst.ok) {
+    assert.equal(validWithInst.payload.installment_id, 'inst-2');
+  }
+
+  // When candidate has no installments, null installment_id is allowed
+  const noInstAllowed = buildCandidatePaymentInsertPayload(
+    {
+      candidate_id: 'cand-1',
+      installment_id: '',
+      amount: '25000',
+      paid_on: '2026-12-10',
+      reference: 'UTR999',
+      proof_path: 'cand-1/payments/proof.pdf',
+    },
+    { hasAnyInstallments: false, payableInstallments: [] },
+  );
+  assert.equal(noInstAllowed.ok, true);
+  if (noInstAllowed.ok) {
+    assert.equal(noInstAllowed.payload.installment_id, null);
+  }
+
+  // Admin link rules: pending & confirmed allowed, rejected disallowed
+  assert.equal(canAdminLinkPayment('pending'), true);
+  assert.equal(canAdminLinkPayment('confirmed'), true);
+  assert.equal(canAdminLinkPayment('rejected'), false);
+
+  // Confirm warning only when payment is unlinked AND candidate has installments
+  assert.equal(shouldWarnUnlinkedPaymentConfirm({ installment_id: null }, 2), true);
+  assert.equal(shouldWarnUnlinkedPaymentConfirm({ installment_id: null }, 0), false);
+  assert.equal(shouldWarnUnlinkedPaymentConfirm({ installment_id: 'inst-2' }, 2), false);
+
+  // Admin link payload ONLY contains installment_id (never amount, status, confirmed_by, confirmed_at)
+  assert.equal(buildAdminLinkInstallmentPayload('', ['inst-1']).ok, false);
+  assert.equal(buildAdminLinkInstallmentPayload('other', ['inst-1']).ok, false);
+
+  const linkRes = buildAdminLinkInstallmentPayload('inst-2', ['inst-1', 'inst-2']);
+  assert.equal(linkRes.ok, true);
+  if (linkRes.ok) {
+    assert.deepEqual(Object.keys(linkRes.payload), ['installment_id']);
+    assert.equal(linkRes.payload.installment_id, 'inst-2');
+    assert.equal('amount' in linkRes.payload, false);
+    assert.equal('status' in linkRes.payload, false);
+    assert.equal('confirmed_by' in linkRes.payload, false);
+    assert.equal('confirmed_at' in linkRes.payload, false);
+  }
+
+  assert.equal(formatInstallmentStateLabel('submitted'), 'Awaiting confirmation');
+  assert.equal(formatInstallmentStateLabel('overdue'), 'Overdue');
+});
+
+
 

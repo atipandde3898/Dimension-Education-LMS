@@ -20,6 +20,8 @@ import type {
 import {
   CANDIDATE_DOCS_BUCKET,
   buildCandidatePaymentInsertPayload,
+  computeInstallmentRemainingAmount,
+  filterPayableInstallments,
   formatDate,
   formatDbError,
   formatInr,
@@ -155,12 +157,29 @@ export function CandidateFeesView({
   );
 
   const payableInstallments = useMemo(
-    () =>
-      [...installments]
-        .filter((inst) => inst.state !== 'paid' && inst.state !== 'submitted')
-        .sort((a, b) => Number(a.seq) - Number(b.seq)),
+    () => filterPayableInstallments(installments),
     [installments],
   );
+
+  // Guard stale session-draft installment selection if it is no longer payable
+  useEffect(() => {
+    if (!submitModalOpen || installments.length === 0) return;
+    if (
+      selectedInstallmentId &&
+      !payableInstallments.some((inst) => inst.id === selectedInstallmentId)
+    ) {
+      const fallback = payableInstallments[0] ?? null;
+      setSelectedInstallmentId(fallback ? fallback.id : '');
+      setAmountInput(
+        fallback ? String(computeInstallmentRemainingAmount(fallback)) : '',
+      );
+    }
+  }, [
+    submitModalOpen,
+    installments.length,
+    payableInstallments,
+    selectedInstallmentId,
+  ]);
 
   const pendingPaymentsCount = useMemo(
     () => payments.filter((p) => p.status === 'pending').length,
@@ -191,7 +210,12 @@ export function CandidateFeesView({
     installment?: InstallmentStatus | null;
     defaultAmount?: number | null;
   }) => {
-    let targetInst = opts?.installment ?? null;
+    let targetInst =
+      opts?.installment &&
+      opts.installment.state !== 'paid' &&
+      opts.installment.state !== 'submitted'
+        ? opts.installment
+        : null;
     if (!targetInst && payableInstallments.length > 0) {
       targetInst = payableInstallments[0];
     }
@@ -201,16 +225,7 @@ export function CandidateFeesView({
     if (opts?.defaultAmount !== undefined && opts.defaultAmount !== null) {
       setAmountInput(opts.defaultAmount > 0 ? String(opts.defaultAmount) : '');
     } else if (targetInst) {
-      const remaining = Math.max(
-        0,
-        Math.round(
-          (Number(targetInst.amount) -
-            Number(targetInst.paid || 0) -
-            Number(targetInst.pending_amount || 0)) *
-            100,
-        ) / 100,
-      );
-      setAmountInput(remaining > 0 ? String(remaining) : String(targetInst.amount));
+      setAmountInput(String(computeInstallmentRemainingAmount(targetInst)));
     } else {
       setAmountInput('');
     }
@@ -260,7 +275,7 @@ export function CandidateFeesView({
       const { error: uploadErr } = await client.storage
         .from(CANDIDATE_DOCS_BUCKET)
         .upload(fileValidation.storagePath, preparedFile, {
-          upsert: true,
+          upsert: false,
           contentType: preparedFile.type || undefined,
         });
 
@@ -304,14 +319,20 @@ export function CandidateFeesView({
       return;
     }
 
-    const builtInsert = buildCandidatePaymentInsertPayload({
-      candidate_id: candidateId,
-      installment_id: selectedInstallmentId || null,
-      amount: amountInput,
-      paid_on: paidOnInput,
-      reference: referenceInput,
-      proof_path: uploadedProofPath,
-    });
+    const builtInsert = buildCandidatePaymentInsertPayload(
+      {
+        candidate_id: candidateId,
+        installment_id: selectedInstallmentId || null,
+        amount: amountInput,
+        paid_on: paidOnInput,
+        reference: referenceInput,
+        proof_path: uploadedProofPath,
+      },
+      {
+        hasAnyInstallments: installments.length > 0,
+        payableInstallments,
+      },
+    );
 
     if (!builtInsert.ok) {
       setSubmitError(builtInsert.error);
@@ -823,22 +844,14 @@ export function CandidateFeesView({
               onChange={(e) => {
                 const nextId = e.target.value;
                 setSelectedInstallmentId(nextId);
+                if (submitError) setSubmitError(null);
                 if (nextId) {
-                  const matched = installments.find(
+                  const matched = payableInstallments.find(
                     (inst) => inst.id === nextId,
                   );
                   if (matched) {
-                    const rem = Math.max(
-                      0,
-                      Math.round(
-                        (Number(matched.amount) -
-                          Number(matched.paid || 0) -
-                          Number(matched.pending_amount || 0)) *
-                          100,
-                      ) / 100,
-                    );
                     setAmountInput(
-                      rem > 0 ? String(rem) : String(matched.amount),
+                      String(computeInstallmentRemainingAmount(matched)),
                     );
                   }
                 } else {
@@ -850,18 +863,12 @@ export function CandidateFeesView({
               {installments.length > 0 ? (
                 <>
                   <option value="" disabled>
-                    Select an installment
+                    {payableInstallments.length > 0
+                      ? 'Select an installment'
+                      : 'No unpaid installments available'}
                   </option>
                   {payableInstallments.map((inst) => {
-                    const remaining = Math.max(
-                      0,
-                      Math.round(
-                        (Number(inst.amount) -
-                          Number(inst.paid || 0) -
-                          Number(inst.pending_amount || 0)) *
-                          100,
-                      ) / 100,
-                    );
+                    const remaining = computeInstallmentRemainingAmount(inst);
                     return (
                       <option key={inst.id} value={inst.id}>
                         Installment #{inst.seq} · Due {formatDate(inst.due_date)} ·{' '}
@@ -874,6 +881,16 @@ export function CandidateFeesView({
                 <option value="">General payment (not linked to an installment)</option>
               )}
             </select>
+            {installments.length === 0 && (
+              <p className="mt-1.5 text-xs text-slate-600">
+                Your installments have not been set up yet.
+              </p>
+            )}
+            {installments.length > 0 && payableInstallments.length === 0 && (
+              <p className="mt-1.5 text-xs text-amber-800">
+                All scheduled installments are already paid or awaiting confirmation.
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

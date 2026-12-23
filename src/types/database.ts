@@ -341,6 +341,38 @@ export interface ClassSession {
   session_date: string;
   duration_minutes: number;
   topic: string;
+  batch_topic_id?: string | null;
+}
+
+export interface ModuleTopic {
+  id: string;
+  module_id: string;
+  title: string;
+  position: number;
+  active: boolean;
+  created_at: string;
+}
+
+export type BatchTopicStatus = 'pending' | 'completed';
+
+export interface BatchTopic {
+  id: string;
+  batch_id: string;
+  module_topic_id: string | null;
+  title: string;
+  position: number;
+  status: BatchTopicStatus;
+  completed_at: string | null;
+  completed_by_name: string | null;
+  doubts_until: string | null;
+  doubts_open: boolean;
+  can_undo: boolean;
+}
+
+export interface TopicEmailStatus {
+  total: number;
+  sent: number;
+  waiting: number;
 }
 
 export interface SmeBatchCandidate {

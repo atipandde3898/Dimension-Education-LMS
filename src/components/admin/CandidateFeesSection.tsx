@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Eye,
+  Link2,
   Mail,
   Pencil,
   Plus,
@@ -23,6 +24,7 @@ import {
   buildAdminPaymentDecisionPayload,
   buildFeePlanUpsertPayload,
   buildInstallmentPayload,
+  canAdminLinkPayment,
   computeInstallmentMismatch,
   formatDate,
   formatDbError,
@@ -31,6 +33,7 @@ import {
   hasCandidateFeePlan,
   hasPaymentBeenEmailedToFinance,
   isFinanceEmailSendDisabled,
+  shouldWarnUnlinkedPaymentConfirm,
 } from '../../utils/domain';
 import {
   clearSessionDraft,
@@ -43,10 +46,15 @@ import {
   InstallmentStateBadge,
   PaymentFinanceEmailBadge,
   PaymentStatusBadge,
+  UnlinkedBadge,
 } from '../ui/FeeWidgets';
 import { Modal } from '../ui/Modal';
 import { EmptyState, ErrorState, TableSkeleton } from '../ui/States';
 import { EmailFinanceModal, type EmailFinanceTarget } from './EmailFinanceModal';
+import {
+  LinkInstallmentModal,
+  UnlinkedConfirmWarningModal,
+} from './LinkInstallmentModal';
 
 interface CandidateFeesSectionProps {
   candidateId: string;
@@ -194,6 +202,11 @@ export function CandidateFeesSection({
   const [confirmingPaymentId, setConfirmingPaymentId] = useState<string | null>(
     null,
   );
+  const [linkTargetPayment, setLinkTargetPayment] = useState<Payment | null>(
+    null,
+  );
+  const [unlinkedConfirmTarget, setUnlinkedConfirmTarget] =
+    useState<Payment | null>(null);
   const [paymentToReject, setPaymentToReject] = useState<Payment | null>(null);
   const [rejectingPayment, setRejectingPayment] = useState(false);
   const [previewProofPayment, setPreviewProofPayment] =
@@ -605,7 +618,26 @@ export function CandidateFeesSection({
     onFeesUpdated?.();
   };
 
-  const handleConfirmPayment = async (payment: Payment) => {
+  const linkableInstallments = useMemo<InstallmentStatus[]>(() => {
+    if (installmentStatuses.length > 0) {
+      return [...installmentStatuses].sort(
+        (a, b) => Number(a.seq) - Number(b.seq),
+      );
+    }
+    return [...installments]
+      .sort((a, b) => Number(a.seq) - Number(b.seq))
+      .map((inst) => ({
+        id: inst.id,
+        candidate_id: inst.candidate_id,
+        seq: inst.seq,
+        due_date: inst.due_date,
+        amount: inst.amount,
+        paid: 0,
+        state: 'upcoming',
+      }));
+  }, [installmentStatuses, installments]);
+
+  const executeConfirmPayment = async (payment: Payment) => {
     const client = supabase;
     if (!client) return;
 
@@ -620,6 +652,7 @@ export function CandidateFeesSection({
 
     if (updateErr) {
       setConfirmingPaymentId(null);
+      setUnlinkedConfirmTarget(null);
       setPaymentFeedback({
         type: 'error',
         message: formatDbError(updateErr),
@@ -629,6 +662,7 @@ export function CandidateFeesSection({
 
     await loadFeesData(false, false);
     setConfirmingPaymentId(null);
+    setUnlinkedConfirmTarget(null);
     const confirmMsg = `Payment of ${formatInr(payment.amount)} confirmed.`;
     setPaymentFeedback({
       type: 'success',
@@ -639,6 +673,14 @@ export function CandidateFeesSection({
       emailTarget: toEmailFinanceTarget(payment),
     });
     onFeesUpdated?.();
+  };
+
+  const handleConfirmPayment = async (payment: Payment) => {
+    if (shouldWarnUnlinkedPaymentConfirm(payment, linkableInstallments.length)) {
+      setUnlinkedConfirmTarget(payment);
+      return;
+    }
+    await executeConfirmPayment(payment);
   };
 
   const openEmailFinanceFlow = (
@@ -1177,7 +1219,19 @@ export function CandidateFeesSection({
                               Linked installment
                             </span>
                           ) : (
-                            <span className="text-slate-400">Unlinked</span>
+                            <div className="inline-flex items-center gap-2">
+                              <UnlinkedBadge />
+                              {canAdminLinkPayment(pay.status) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setLinkTargetPayment(pay)}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline whitespace-nowrap"
+                                >
+                                  <Link2 className="w-3 h-3" />
+                                  Link to installment
+                                </button>
+                              )}
+                            </div>
                           )}
                         </td>
                         <td className="px-4 py-3">
@@ -1282,6 +1336,22 @@ export function CandidateFeesSection({
                       </div>
                       <PaymentStatusBadge status={pay.status} />
                     </div>
+
+                    {!pay.installment_id && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <UnlinkedBadge />
+                        {canAdminLinkPayment(pay.status) && (
+                          <button
+                            type="button"
+                            onClick={() => setLinkTargetPayment(pay)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 hover:underline whitespace-nowrap"
+                          >
+                            <Link2 className="w-3 h-3" />
+                            Link to installment
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     <p className="text-xs text-slate-600">
                       Ref:{' '}
@@ -1538,6 +1608,47 @@ export function CandidateFeesSection({
           setPaymentFeedback({ type: 'success', message });
           setFinanceToast({ message, emailTarget: null });
           await loadFeesData(false, false);
+        }}
+      />
+
+      {/* Link Unlinked Payment to Installment Modal */}
+      <LinkInstallmentModal
+        open={Boolean(linkTargetPayment)}
+        payment={linkTargetPayment}
+        candidateLabel={candidateLabel}
+        installments={linkableInstallments}
+        onClose={() => setLinkTargetPayment(null)}
+        onLinked={async (seq) => {
+          const targetAmt = linkTargetPayment?.amount ?? 0;
+          setLinkTargetPayment(null);
+          await loadFeesData(false, false);
+          setPaymentFeedback({
+            type: 'success',
+            message: `Payment of ${formatInr(targetAmt)} linked to Installment #${seq}.`,
+          });
+          onFeesUpdated?.();
+        }}
+      />
+
+      {/* Warning when confirming an unlinked payment if candidate has installments */}
+      <UnlinkedConfirmWarningModal
+        open={Boolean(unlinkedConfirmTarget)}
+        payment={unlinkedConfirmTarget}
+        candidateLabel={candidateLabel}
+        confirming={
+          Boolean(unlinkedConfirmTarget) &&
+          confirmingPaymentId === unlinkedConfirmTarget?.id
+        }
+        onClose={() => setUnlinkedConfirmTarget(null)}
+        onLinkNow={() => {
+          if (!unlinkedConfirmTarget) return;
+          const target = unlinkedConfirmTarget;
+          setUnlinkedConfirmTarget(null);
+          setLinkTargetPayment(target);
+        }}
+        onConfirmAnyway={() => {
+          if (!unlinkedConfirmTarget) return;
+          void executeConfirmPayment(unlinkedConfirmTarget);
         }}
       />
 

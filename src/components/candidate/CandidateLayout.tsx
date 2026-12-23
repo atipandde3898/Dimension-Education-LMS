@@ -5,6 +5,7 @@ import {
   FileCheck2,
   Home,
   IndianRupee,
+  ListChecks,
   Lock,
   Menu,
   MessageSquare,
@@ -22,6 +23,7 @@ export type CandidateSection =
   | 'opportunities'
   | 'fees'
   | 'timetable'
+  | 'topics'
   | 'tickets'
   | 'profile';
 
@@ -48,6 +50,7 @@ const CANDIDATE_NAV: Array<{
   { id: 'opportunities', label: 'Opportunities', icon: Briefcase },
   { id: 'fees', label: 'Fees', icon: IndianRupee },
   { id: 'timetable', label: 'Timetable', icon: Calendar },
+  { id: 'topics', label: 'Topics', icon: ListChecks },
   { id: 'tickets', label: 'Tickets', icon: MessageSquare },
   { id: 'profile', label: 'My profile', icon: User },
 ];
@@ -88,6 +91,7 @@ export function CandidateLayout({
     opportunities: 'Live placement openings shared with you — respond before closing time.',
     fees: 'Installment schedule, fee balance, and payment submissions.',
     timetable: 'Weekly scheduled classes and live session links.',
+    topics: 'Curriculum topics covered in your batch and verification timeline.',
     tickets: 'Helpdesk requests, support messages, and administrative follow-up.',
     profile: 'Your verified enrollment credentials and registered contact info.',
   };
@@ -98,6 +102,7 @@ export function CandidateLayout({
     opportunities: 'Job Opportunities',
     fees: 'Fees & Payments',
     timetable: 'Class Timetable',
+    topics: 'Course Topics',
     tickets: 'Support Tickets',
     profile: 'My Profile',
   };
@@ -145,11 +150,12 @@ export function CandidateLayout({
                       {unansweredOpportunitiesCount}
                     </span>
                   )}
-                {item.id === 'timetable' && isTimetableLocked && (
-                  <span title="Complete your onboarding to continue">
-                    <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" strokeWidth={1.75} />
-                  </span>
-                )}
+                {(item.id === 'timetable' || item.id === 'topics') &&
+                  isTimetableLocked && (
+                    <span title="Complete your onboarding to continue">
+                      <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" strokeWidth={1.75} />
+                    </span>
+                  )}
               </button>
             );
           })}
@@ -240,9 +246,10 @@ export function CandidateLayout({
                           {unansweredOpportunitiesCount}
                         </span>
                       )}
-                    {item.id === 'timetable' && isTimetableLocked && (
-                      <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" strokeWidth={1.75} />
-                    )}
+                    {(item.id === 'timetable' || item.id === 'topics') &&
+                      isTimetableLocked && (
+                        <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" strokeWidth={1.75} />
+                      )}
                   </button>
                 );
               })}
